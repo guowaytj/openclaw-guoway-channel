@@ -14,15 +14,22 @@ function apiKey(account) {
   return `${account.accountId}\u0000${account.baseUrl}\u0000${account.botId}`;
 }
 
+function dropIdleApis(accountId) {
+  const prefix = `${accountId}\u0000`;
+  for (const key of idleApis.keys()) {
+    if (key.startsWith(prefix)) idleApis.delete(key);
+  }
+}
+
 export function registerRuntimeClient(accountId, client) {
   clients.set(accountId, client);
   // Gateway 启动后一律走运行中的 client，清掉可能残留的独立 HTTP 客户端
-  idleApis.delete(accountId);
+  dropIdleApis(accountId);
 }
 
 export function unregisterRuntimeClient(accountId, client) {
   if (clients.get(accountId) === client) clients.delete(accountId);
-  idleApis.delete(accountId);
+  dropIdleApis(accountId);
 }
 
 export function getRuntimeClient(accountId) {

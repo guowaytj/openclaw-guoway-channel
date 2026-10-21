@@ -14,7 +14,7 @@
 
 - **零 SDK 依赖**：直接导出手写 `ChannelPlugin` 对象，不导入 `openclaw/plugin-sdk/*`，纯 ESM + `ws`，升级宿主不容易因编译产物变化而崩溃
 - **真实渠道语义**：`gateway.startAccount` 管理 Bot WebSocket 生命周期，`outbound.sendText` 支持 Agent 主动发消息
-- **45 秒窗口适配**：服务端只等 45s，插件默认 38s 发送兜底文案，可配置 5–43s
+- **45 秒窗口适配**：服务端只等 45s，插件从消息到达起算默认 38s 发兜底（排队时间也计入），可配置 5–43s；超时会主动结束本轮并释放会话队列
 - **只发最终回复**：`block` / `tool` 中间产物全部丢弃，避免访客收到碎片；兼容 `queuedFinal` 兜底
 - **会话级串行**：同一访客会话按顺序处理，不同会话并行，并发上限可配
 - **可靠投递**：`msg_id` 本地去重、`client_msg_id` 服务端幂等、长文本自动分块
@@ -52,7 +52,7 @@ openclaw plugins inspect guoway --runtime --json
 ```bash
 cd openclaw-guoway-channel
 npm pack --pack-destination /tmp
-openclaw plugins install npm-pack:/tmp/guoway-openclaw-guoway-1.0.0.tgz --force
+openclaw plugins install npm-pack:/tmp/guoway-openclaw-guoway-1.0.1.tgz --force
 openclaw plugins inspect guoway --runtime --json
 ```
 
@@ -175,7 +175,7 @@ export GUOWAY_BOT_SECRET=secret_xxx
 
 ## 行为与限制
 
-- **45s 回复窗口**：服务端超时后会回退内置机器人或兜底提示。插件默认 38s 发兜底，务必保持 `replyTimeoutMs < 45000`。
+- **45s 回复窗口**：服务端超时后会回退内置机器人或兜底提示。插件默认从消息到达起算 38s 发兜底（排队等待同样消耗预算），务必保持 `replyTimeoutMs < 45000`；超时会结束本轮并释放队列。
 - **同一 Bot 单活连接**：服务端只保留最新一条 WebSocket，多实例/多插件同时连同一 Bot 会互相踢下线。
 - **机器人阶段**：只处理 `serve_status=0` 且 `serve_type≠2` 的消息；访客已转人工或会话关闭后，服务端返回 409，插件静默停止回复。
 - **非文本消息**：图片、文件、语音等不会下载，只发送提示文案并按 `transferOnUnsupported` 转人工。
@@ -191,11 +191,12 @@ npm test
 
 测试使用 `test/mock-bot.mjs`（真实 HTTP + WebSocket mock），不需要启动客服服务端。覆盖：
 
-- 配置解析：单/多账号合并、URL 校验、超时钳制、密钥不外泄
+- 配置解析：单/多账号合并、URL 校验（含大写 scheme）、超时钳制、`defaultAccount` 回退、删除 default 不影响其他账号、密钥不外泄
 - 工具函数：目标规范化、长文本分块、ID 脱敏
 - 插件入口：`api.registerChannel` 注册、`tool-discovery` 模式跳过
-- 入站：只发 `final`、`msg_id` 去重、阶段过滤、关键词转人工、非文本提示、超时兜底、`queuedFinal`、409 静默、白名单
-- 端到端：Gateway 建立 WS → 收访客消息 → Agent final → HTTP 回复；授权吊销后自动重连
+- 入站：只发 `final`、`msg_id` 去重、阶段过滤、关键词转人工、非文本提示、超时兜底、排队超窗直接兜底、dispatch 超时释放队列、`queuedFinal`、409 静默、白名单
+- 端到端：Gateway 建立 WS → 收访客消息 → Agent final → HTTP 回复；授权吊销后保持 blocked 并自动重连
+- 客户端：`stop` 后可重新 `start`；分块 `client_msg_id` 唯一性；运行时 HTTP 客户端缓存清理
 - 出站：`sendText` 主动发消息返回 conversation target
 - 状态：`probeAccount` 返回 Bot 在线信息
 

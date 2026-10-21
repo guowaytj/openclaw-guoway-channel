@@ -31,6 +31,11 @@ export class ImClient {
     this.connected = false;
     this.stopping = false;
     this.loopPromise = null;
+    // 每次 start 递增，用来让 stop 后残留的旧循环自动失效
+    this.runId = 0;
+    // 主动重建连接（如授权吊销）不算被其他实例抢占
+    this.expectedClose = false;
+    this.reconnectWake = null;
     this.reconnectDelay = account.reconnectMinMs;
 
     this.stats = {
@@ -50,12 +55,27 @@ export class ImClient {
   start() {
     if (this.loopPromise) return this.loopPromise;
     this.stopping = false;
-    this.loopPromise = this.runLoop();
-    return this.loopPromise;
+    const runId = ++this.runId;
+    const loop = this.runLoop(runId);
+    this.loopPromise = loop;
+    loop.then(
+      () => {
+        if (this.loopPromise === loop) this.loopPromise = null;
+      },
+      () => {
+        if (this.loopPromise === loop) this.loopPromise = null;
+      }
+    );
+    return loop;
   }
 
   async stop() {
     this.stopping = true;
+    this.runId += 1;
+    const loop = this.loopPromise;
+    // 立即解绑，允许 stop 超时后重新 start；旧循环会因 runId 不匹配自行退出
+    this.loopPromise = null;
+    this.reconnectWake?.();
     if (this.ws) {
       try {
         this.ws.close(1000, 'channel shutdown');
@@ -63,7 +83,9 @@ export class ImClient {
         /* 忽略关闭异常 */
       }
     }
-    await Promise.race([this.loopPromise, sleep(3000)]).catch(() => {});
+    if (loop) {
+      await Promise.race([loop, sleep(3000, { unref: true })]).catch(() => {});
+    }
     this.connected = false;
   }
 
@@ -78,11 +100,12 @@ export class ImClient {
 
   // ---------------------------------------------------------------- 主循环
 
-  async runLoop() {
-    while (!this.stopping) {
+  async runLoop(runId = this.runId) {
+    while (!this.stopping && runId === this.runId) {
+      let result;
       try {
         if (!this.http.token) await this.http.fetchToken();
-        await this.connectOnce();
+        result = await this.connectOnce(runId);
       } catch (err) {
         this.stats.lastError = err?.message || String(err);
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
@@ -96,12 +119,42 @@ export class ImClient {
           this.log?.warn?.('WebSocket 连接异常，稍后重试', { err });
         }
       }
-      if (this.stopping) break;
+      if (this.stopping || runId !== this.runId) break;
 
-      const delay = this.nextDelay();
+      let delay;
+      if (result?.likelyReplaced) {
+        // 两个实例同时连同一个 Bot 会互相踢下线；固定长退避，避免 1Hz 互踢
+        this.reconnectDelay = this.cfg.reconnectMaxMs;
+        delay = this.cfg.reconnectMaxMs;
+        this.log?.warn?.('连接建立后立即被关闭，疑似其他实例占用同一 Bot，延长重连', {
+          delay_ms: delay
+        });
+      } else {
+        if (result && (result.durationMs >= 5000 || result.hadMessages)) {
+          this.reconnectDelay = this.cfg.reconnectMinMs;
+        }
+        delay = this.nextDelay();
+      }
       this.log?.info?.('准备重连', { delay_ms: delay });
-      await sleep(delay);
+      await this.waitBeforeReconnect(delay);
     }
+  }
+
+  /** 可被 stop() 立即唤醒的重连等待，避免停止后仍残留 30s 定时器。 */
+  waitBeforeReconnect(ms) {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (this.reconnectWake === finish) this.reconnectWake = null;
+        resolve();
+      };
+      timer = setTimeout(finish, ms);
+      this.reconnectWake = finish;
+    });
   }
 
   nextDelay() {
@@ -114,6 +167,7 @@ export class ImClient {
 
   reconnectNow(reason) {
     if (!this.ws) return;
+    this.expectedClose = true;
     this.log?.info?.('主动重建连接', { reason });
     try {
       this.ws.close(4001, reason);
@@ -124,26 +178,33 @@ export class ImClient {
 
   // ---------------------------------------------------------------- WebSocket
 
-  async connectOnce() {
-    if (this.stopping) return;
+  async connectOnce(runId = this.runId) {
+    if (this.stopping || runId !== this.runId) return;
+    // 每次连接独立记录主动关闭标记，避免上一次连接的标记污染本次连接
+    this.expectedClose = false;
 
     const ws = new WebSocket(this.cfg.wsUrl, { handshakeTimeout: 15000 });
     this.ws = ws;
     let wasConnected = false;
+    const messagesBefore = this.stats.messages;
+    let expectedClose = false;
 
     const closed = new Promise((resolve) => {
       ws.once('close', (code, reason) => {
         const firstClose = this.ws === ws;
         if (firstClose) {
+          expectedClose = this.expectedClose;
+          this.expectedClose = false;
           this.ws = null;
           this.connected = false;
           this.stats.disconnects += 1;
-        }
-        if (wasConnected && this.onDisconnect) {
-          try {
-            this.onDisconnect({ code, reason: String(reason || '') });
-          } catch (err) {
-            this.log?.warn?.('onDisconnect 回调异常', { err });
+          // 旧连接在新连接建立后才关闭时，不能把新连接的状态改成断开
+          if (wasConnected && this.onDisconnect) {
+            try {
+              this.onDisconnect({ code, reason: String(reason || '') });
+            } catch (err) {
+              this.log?.warn?.('onDisconnect 回调异常', { err });
+            }
           }
         }
         this.log?.info?.('WebSocket 已断开', { code, reason: String(reason || '') });
@@ -213,7 +274,10 @@ export class ImClient {
           return;
         }
 
-        if (frame.type === 'notify') this.handleNotify(frame);
+        // 旧连接在 stop/restart 后可能还有残留帧，不能影响新连接
+        if (frame.type === 'notify' && !this.stopping && runId === this.runId) {
+          this.handleNotify(frame);
+        }
       });
 
       // 常驻 error 监听：认证阶段失败会中断本次连接；认证后仅记录，避免未处理的 error 事件导致进程退出
@@ -245,19 +309,21 @@ export class ImClient {
       throw err;
     }
 
-    if (this.stopping) {
+    // 认证响应与 bot_auth_revoked 通知可能同批到达：通知已请求重建时，
+    // 不能再把状态改成 ready，否则会覆盖 blocked。
+    if (this.stopping || runId !== this.runId || this.expectedClose) {
       try {
         ws.close(1000, 'channel shutdown');
       } catch {
         /* 忽略 */
       }
       await closed;
-      return;
+      return { durationMs: 0, hadMessages: false, likelyReplaced: false };
     }
 
     wasConnected = true;
     this.connected = true;
-    this.reconnectDelay = this.cfg.reconnectMinMs;
+    const connectedAt = Date.now();
     this.stats.connects += 1;
     this.stats.lastConnectedAt = new Date().toISOString();
     this.stats.lastError = null;
@@ -269,6 +335,15 @@ export class ImClient {
     }
 
     await closed;
+
+    const durationMs = Date.now() - connectedAt;
+    const hadMessages = this.stats.messages > messagesBefore;
+    return {
+      durationMs,
+      hadMessages,
+      // 极短、没收到消息、也不是主动重建，通常是同一 Bot 被另一个实例抢占
+      likelyReplaced: durationMs < 5000 && !hadMessages && !expectedClose
+    };
   }
 
   handleNotify(frame) {

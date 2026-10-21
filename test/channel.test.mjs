@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import register, { guowayPlugin } from '../index.js';
+import { BotApi } from '../src/bot-api.js';
+import { ImClient } from '../src/im-client.js';
 import { createInboundHandler } from '../src/inbound.js';
 import { KeyedQueue } from '../src/queue.js';
 import {
@@ -10,6 +12,11 @@ import {
   listGuowayAccountIds,
   resolveGuowayAccount
 } from '../src/config.js';
+import {
+  getBotApi,
+  registerRuntimeClient,
+  unregisterRuntimeClient
+} from '../src/runtime-registry.js';
 import { chunkText, maskId, normalizeTarget } from '../src/util.js';
 import { startMockBot } from './mock-bot.mjs';
 
@@ -205,6 +212,54 @@ test('配置：单账号、多账号合并、默认值与校验', () => {
   assert.equal(bad.configured, false);
   assert.match(bad.configError, /http:\/\/ 或 https:\/\//);
   assert.match(bad.configError, /缺少 botId/);
+
+  // 大写 scheme 也必须生成合法的 wss://，不能变成 wsS://
+  const upper = resolveGuowayAccount(
+    {
+      channels: {
+        guoway: { baseUrl: 'HTTPS://KF.EXAMPLE.COM', botId: 'b', botSecret: 's' }
+      }
+    },
+    'default'
+  );
+  assert.equal(upper.wsUrl, 'wss://KF.EXAMPLE.COM/ws');
+
+  // defaultAccount 指向不存在的账号时回退到真实账号，不能解析出幽灵账号
+  const ghost = {
+    channels: {
+      guoway: {
+        defaultAccount: 'ghost',
+        accounts: { sales: { botId: 'bot-2', botSecret: 'secret-2' } }
+      }
+    }
+  };
+  assert.equal(defaultGuowayAccountId(ghost), 'sales');
+});
+
+test('配置：删除 default 账号保留 accounts 下的其他账号', () => {
+  const cfg = {
+    channels: {
+      guoway: {
+        baseUrl: 'https://kf.example.com',
+        botId: 'bot-default',
+        botSecret: 'secret-default',
+        defaultAccount: 'default',
+        accounts: {
+          sales: { botId: 'bot-sales', botSecret: 'secret-sales' }
+        }
+      }
+    }
+  };
+
+  const next = guowayPlugin.config.deleteAccount({ cfg, accountId: 'default' });
+  assert.equal(next.channels.guoway.accounts.sales.botId, 'bot-sales');
+  assert.equal(next.channels.guoway.botId, undefined);
+  assert.equal(next.channels.guoway.botSecret, undefined);
+  assert.equal(next.channels.guoway.defaultAccount, undefined);
+  assert.deepEqual(listGuowayAccountIds(next), ['sales']);
+
+  const cleaned = guowayPlugin.config.deleteAccount({ cfg: next, accountId: 'sales' });
+  assert.equal(cleaned.channels?.guoway, undefined);
 });
 
 test('工具：目标规范化、长文本分块与日志脱敏', () => {
@@ -310,16 +365,39 @@ test('入站：非文本消息先提示，再按配置转人工', async () => {
   assert.match(sends[0].content, /转接人工/);
 });
 
-test('入站：Agent 超时发送兜底文案', async () => {
-  const { inbound, sends } = createUnitInbound({
+test('入站：Agent 悬挂超时后释放会话队列', async () => {
+  const { inbound, sends, calls } = createUnitInbound({
     accountPatch: { replyTimeoutMs: 60, fallbackReply: '稍后再试' },
     runtimeOptions: { hang: true }
   });
 
   inbound.handle(makeMessage({ msg_id: 'timeout-1' }));
   await waitFor(() => sends.length === 1);
-
   assert.equal(sends[0].content, '稍后再试');
+
+  // 超时不仅发兜底，还必须结束 dispatch 等待，释放并发槽与会话链
+  await waitFor(() => inbound.queue.status.active === 0);
+  assert.equal(inbound.queue.status.sessions, 0);
+
+  inbound.handle(makeMessage({ msg_id: 'timeout-2' }));
+  await waitFor(() => sends.length === 2);
+  assert.equal(calls.dispatched.length, 2);
+  await waitFor(() => inbound.queue.status.active === 0);
+});
+
+test('入站：排队耗尽回复预算时直接兜底，不再调用 Agent', async () => {
+  const { inbound, sends, calls } = createUnitInbound({
+    accountPatch: { replyTimeoutMs: 50, fallbackReply: '排队超时' }
+  });
+
+  // 占住同一会话的处理链，模拟前一条消息仍在处理；后一条消息排队超过 50ms
+  inbound.queue.run('sess-1', () => sleep(200)).catch(() => {});
+  inbound.handle(makeMessage({ msg_id: 'deadline-1' }));
+  await waitFor(() => sends.length === 1, { timeout: 2000 });
+
+  assert.equal(sends[0].content, '排队超时');
+  assert.equal(calls.dispatched.length, 0);
+  assert.equal(inbound.stats.failed, 0);
 });
 
 test('入站：deliver 没有 final 时使用 queuedFinal', async () => {
@@ -409,6 +487,7 @@ test('端到端：Gateway 连接 mock Bot，收访客消息并由 Agent 回复',
   await handle.stop();
   assert.equal(status.running, false);
   assert.equal(status.connected, false);
+  assert.equal(status.lifecycle, 'stopped');
 });
 
 test('端到端：Bot 授权吊销后自动重连', async (t) => {
@@ -431,9 +510,30 @@ test('端到端：Bot 授权吊销后自动重连', async (t) => {
 
   await bot.waitForConnection();
   bot.pushAuthRevoked();
+  // 吊销后先保持 blocked，不能被 close 回调覆盖成 recovering
+  await waitFor(() => status.lifecycle === 'blocked');
   await bot.waitForReconnect(2);
   await waitFor(() => status.connected === true);
   assert.equal(bot.state.connections >= 2, true);
+});
+
+test('客户端：stop 后可以重新 start', async (t) => {
+  const bot = await startMockBot();
+  t.after(() => bot.close());
+
+  const account = resolveGuowayAccount(makeCfg(bot.baseUrl), 'default');
+  const client = new ImClient(account, { log: silentLog });
+  t.after(() => client.stop());
+
+  client.start().catch(() => {});
+  await bot.waitForConnection();
+
+  await client.stop();
+  client.start().catch(() => {});
+  await bot.waitForReconnect(2);
+
+  assert.equal(bot.state.connections >= 2, true);
+  await client.stop();
 });
 
 // ------------------------------------------------------------------ 出站 / 状态
@@ -456,6 +556,48 @@ test('出站：sendText 主动发消息并返回 conversation target', async (t)
   assert.equal(result.meta.chunks, 1);
   assert.equal(bot.state.sends[0].content, '主动通知');
   assert.match(bot.state.sends[0].client_msg_id, /^oc-/);
+});
+
+test('分块：64 字符 client_msg_id 不会因截断产生重复', async (t) => {
+  const bot = await startMockBot();
+  t.after(() => bot.close());
+
+  const api = new BotApi({
+    baseUrl: bot.baseUrl,
+    botId: bot.botId,
+    botSecret: bot.botSecret
+  });
+  const clientMsgId = 'x'.repeat(64);
+  const result = await api.sendMessage({
+    sessionId: 'sess-chunk',
+    content: 'a'.repeat(4500),
+    clientMsgId
+  });
+
+  assert.equal(result.chunks, 3);
+  assert.equal(bot.state.sends.length, 3);
+
+  const ids = bot.state.sends.map((item) => item.client_msg_id);
+  assert.equal(ids[0], clientMsgId);
+  assert.equal(new Set(ids).size, ids.length);
+  for (const id of ids) assert.ok(id.length <= 64);
+});
+
+test('运行时：注册/注销运行客户端会清理独立 HTTP 客户端缓存', () => {
+  const account = {
+    accountId: 'cache-test',
+    baseUrl: 'http://127.0.0.1:1',
+    botId: 'bot-cache',
+    botSecret: 'secret-cache'
+  };
+
+  const first = getBotApi(account);
+  const client = { api: first };
+  registerRuntimeClient(account.accountId, client);
+  unregisterRuntimeClient(account.accountId, client);
+
+  const second = getBotApi(account);
+  assert.notEqual(second, first);
 });
 
 test('状态：probeAccount 返回 Bot 在线信息', async (t) => {

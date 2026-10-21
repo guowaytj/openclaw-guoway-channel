@@ -1,6 +1,10 @@
 /** 通用小工具：配置解析、日志脱敏、目标规范化、文本分块。 */
 
-export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+export const sleep = (ms, { unref = false } = {}) =>
+  new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    if (unref) timer.unref?.();
+  });
 
 export function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);

@@ -134,7 +134,15 @@ export function createInboundHandler({
     }
   }
 
-  async function dispatchToAgent(data, sessionId, msgId, text, visitorName, visitorId) {
+  async function dispatchToAgent(
+    data,
+    sessionId,
+    msgId,
+    text,
+    visitorName,
+    visitorId,
+    deadline
+  ) {
     const rt = runtime;
     if (!rt?.channel?.routing || !rt?.channel?.reply || !rt?.channel?.session) {
       throw new Error('OpenClaw channel runtime 不可用（缺少 routing/reply/session 适配器）');
@@ -143,6 +151,23 @@ export function createInboundHandler({
       throw new Error(
         '当前 OpenClaw 版本缺少 dispatchReplyWithBufferedBlockDispatcher，请升级 OpenClaw'
       );
+    }
+
+    // 45s 窗口从消息到达服务端开始计时，排队等待也消耗预算。
+    // 排队已耗尽预算时不再调用 Agent，避免服务端已用兜底 FAQ 回复后又出现第二个答案。
+    const remainingMs = Number.isFinite(deadline)
+      ? deadline - Date.now()
+      : account.replyTimeoutMs;
+    if (remainingMs <= 0) {
+      log.warn('消息排队已超过回复窗口，直接发送兜底文案', {
+        session_id: maskId(sessionId),
+        msg_id: maskId(msgId),
+        reply_timeout_ms: account.replyTimeoutMs
+      });
+      await sendReply(sessionId, msgId, account.fallbackReply, 1).catch((err) =>
+        log.error('发送兜底文案失败', { session_id: maskId(sessionId), err })
+      );
+      return;
     }
 
     const route = rt.channel.routing.resolveAgentRoute({
@@ -180,11 +205,17 @@ export function createInboundHandler({
       OriginatingTo: sessionId
     });
 
-    // 先启动 45s 窗口计时器：即使会话存储异常/卡住，访客仍能收到兜底文案
+    // 先启动窗口计时器：即使会话存储或 Agent 卡住，也要在预算内结束本轮并释放队列。
     let finalCount = 0;
     let timedOut = false;
     let stopped = false;
     let timer = null;
+    let rejectDeadline;
+    const deadlinePromise = new Promise((_, reject) => {
+      rejectDeadline = reject;
+    });
+    // 提前返回时也要消费超时 rejection，避免 unhandledRejection
+    deadlinePromise.catch(() => {});
 
     const clearReplyTimer = () => {
       if (timer) {
@@ -194,40 +225,63 @@ export function createInboundHandler({
     };
 
     timer = setTimeout(() => {
-      if (timedOut || stopped || finalCount > 0) return;
+      if (stopped) return;
       timedOut = true;
-      log.warn('等待 Agent 回复超时，发送兜底文案', {
-        session_id: maskId(sessionId),
-        timeout_ms: account.replyTimeoutMs
-      });
-      void sendReply(sessionId, msgId, account.fallbackReply, 1).catch(() => {});
-    }, account.replyTimeoutMs);
+      if (finalCount === 0) {
+        log.warn('等待 Agent 回复超时，发送兜底文案', {
+          session_id: maskId(sessionId),
+          msg_id: maskId(msgId),
+          timeout_ms: account.replyTimeoutMs
+        });
+        void sendReply(sessionId, msgId, account.fallbackReply, 1).catch(() => {});
+      } else {
+        log.warn('Agent 已回复但未结束，提前释放会话队列', {
+          session_id: maskId(sessionId),
+          msg_id: maskId(msgId)
+        });
+      }
+      rejectDeadline(new Error('Agent 回复超时'));
+    }, Math.max(1, remainingMs));
     timer.unref?.();
 
     if (typeof rt.channel.session.recordInboundSession === 'function') {
       try {
-        await rt.channel.session.recordInboundSession({
-          storePath,
-          sessionKey: inboundCtx.SessionKey || route.sessionKey,
-          ctx: inboundCtx,
-          updateLastRoute: route.mainSessionKey
-            ? {
-                sessionKey: route.mainSessionKey,
-                channel: CHANNEL_ID,
-                to: sessionId,
-                accountId: account.accountId
-              }
-            : undefined,
-          onRecordError: (err) => {
-            log.error('记录入站会话失败', { session_id: maskId(sessionId), err });
-          }
-        });
+        const recordPromise = Promise.resolve(
+          rt.channel.session.recordInboundSession({
+            storePath,
+            sessionKey: inboundCtx.SessionKey || route.sessionKey,
+            ctx: inboundCtx,
+            updateLastRoute: route.mainSessionKey
+              ? {
+                  sessionKey: route.mainSessionKey,
+                  channel: CHANNEL_ID,
+                  to: sessionId,
+                  accountId: account.accountId
+                }
+              : undefined,
+            onRecordError: (err) => {
+              log.error('记录入站会话失败', { session_id: maskId(sessionId), err });
+            }
+          })
+        );
+        // 存储挂起时也要在窗口内结束，不能永久占住会话队列
+        recordPromise.catch(() => {});
+        await Promise.race([recordPromise, deadlinePromise]);
       } catch (err) {
+        if (timedOut) {
+          clearReplyTimer();
+          return;
+        }
         // 会话存储失败不应阻断本轮 Agent 处理
         log.error('记录入站会话失败', { session_id: maskId(sessionId), err });
       }
     } else {
       log.warn('当前 OpenClaw 版本缺少 recordInboundSession，会话上下文可能不连续');
+    }
+
+    if (timedOut) {
+      clearReplyTimer();
+      return;
     }
 
     const deliver = async (payload, info) => {
@@ -240,27 +294,39 @@ export function createInboundHandler({
       if (!replyText) return;
 
       finalCount += 1;
-      clearReplyTimer();
+      // 不在这里取消截止计时器：dispatch 可能在 final 之后继续挂起，
+      // 仍需由计时器释放会话队列；正常结束时由 finally 清理。
       await sendReply(sessionId, msgId, replyText, finalCount);
     };
 
     let dispatchResult;
     try {
-      dispatchResult = await rt.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
-        ctx: inboundCtx,
-        cfg,
-        dispatcherOptions: {
-          responsePrefix: '',
-          deliver
-        },
-        replyOptions: { disableBlockStreaming: true }
-      });
+      const dispatchPromise = Promise.resolve(
+        rt.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
+          ctx: inboundCtx,
+          cfg,
+          dispatcherOptions: {
+            responsePrefix: '',
+            deliver
+          },
+          replyOptions: { disableBlockStreaming: true }
+        })
+      );
+      // 超时后 dispatch 仍可能继续运行并在之后 reject，提前消费避免 unhandledRejection
+      dispatchPromise.catch(() => {});
+      dispatchResult = await Promise.race([dispatchPromise, deadlinePromise]);
     } catch (err) {
+      if (timedOut) {
+        log.warn('Agent 处理超时，本轮已提前结束', {
+          session_id: maskId(sessionId),
+          msg_id: maskId(msgId)
+        });
+        return;
+      }
       stopped = true;
-      clearReplyTimer();
       stats.failed += 1;
       log.error('Agent 处理失败', { session_id: maskId(sessionId), err });
-      if (!timedOut && finalCount === 0) {
+      if (finalCount === 0) {
         await sendReply(sessionId, msgId, account.fallbackReply, 1).catch(() => {});
       }
       return;
@@ -288,7 +354,7 @@ export function createInboundHandler({
     }
   }
 
-  async function processMessage(data) {
+  async function processMessage(data, deadline) {
     const msgId = String(data?.msg_id || '');
     const sessionId = String(data?.session_id || '');
     if (!msgId || !sessionId) {
@@ -342,7 +408,7 @@ export function createInboundHandler({
       return;
     }
 
-    await dispatchToAgent(data, sessionId, msgId, text, visitorName, visitorId);
+    await dispatchToAgent(data, sessionId, msgId, text, visitorName, visitorId, deadline);
   }
 
   function handle(data) {
@@ -360,8 +426,10 @@ export function createInboundHandler({
       return;
     }
 
+    // 截止时间从消息到达时开始计算，排队等待不能顺延服务端 45s 回复窗口
+    const deadline = Date.now() + account.replyTimeoutMs;
     queue
-      .run(sessionId, () => processMessage(data))
+      .run(sessionId, () => processMessage(data, deadline))
       .catch((err) => {
         stats.failed += 1;
         log.error('处理访客消息失败', {

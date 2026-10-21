@@ -52,6 +52,7 @@ export function createGuowayGateway() {
 
       const queue = new KeyedQueue({ concurrency: account.maxConcurrency });
       let client;
+      let stopped = false;
 
       const inbound = createInboundHandler({
         cfg: ctx.cfg,
@@ -66,10 +67,12 @@ export function createGuowayGateway() {
       client = new ImClient(account, {
         log,
         onMessage: (data) => {
+          if (stopped) return;
           patchStatus({ lastInboundAt: now() });
           inbound.handle(data);
         },
         onConnect: () => {
+          if (stopped) return;
           patchStatus({
             running: true,
             connected: true,
@@ -80,9 +83,14 @@ export function createGuowayGateway() {
           log.info('Bot 已连接', { ws_url: account.wsUrl });
         },
         onDisconnect: () => {
+          if (stopped) return;
+          // 授权吊销后的 close 不能把 blocked 覆盖成 recovering
+          const current = typeof ctx.getStatus === 'function' ? ctx.getStatus() || {} : {};
+          if (current.lifecycle === 'blocked') return;
           patchStatus({ connected: false, lifecycle: 'recovering' });
         },
         onAuthRevoked: () => {
+          if (stopped) return;
           patchStatus({
             connected: false,
             lifecycle: 'blocked',
@@ -115,6 +123,7 @@ export function createGuowayGateway() {
       });
 
       client.start().catch((err) => {
+        if (stopped) return;
         log.error('Bot 客户端主循环异常退出', { err });
         patchStatus({
           running: false,
@@ -124,7 +133,6 @@ export function createGuowayGateway() {
         });
       });
 
-      let stopped = false;
       const stop = async () => {
         if (stopped) return;
         stopped = true;

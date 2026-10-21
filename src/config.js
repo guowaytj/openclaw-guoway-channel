@@ -121,7 +121,8 @@ export function resolveGuowayAccount(cfg, accountId = DEFAULT_ACCOUNT_ID) {
     configured: errors.length === 0,
     configError: errors.join('；'),
     baseUrl,
-    wsUrl: `${baseUrl.replace(/^http/i, 'ws')}/ws`,
+    // 同时兼容 HTTPS:// 这类大写 scheme，避免生成非法的 wsS://
+    wsUrl: `${baseUrl.replace(/^http(s?):/i, (_, secure) => (secure ? 'wss:' : 'ws:'))}/ws`,
     botId,
     botSecret,
     dmPolicy,
@@ -161,9 +162,10 @@ export function listGuowayAccountIds(cfg) {
 
 export function defaultGuowayAccountId(cfg) {
   const preferred = pickString(readSection(cfg).defaultAccount);
-  if (preferred) return preferred;
-
   const ids = listGuowayAccountIds(cfg);
+  // 忽略指向已删除/拼错账号的 defaultAccount，避免解析出“幽灵账号”
+  if (preferred && ids.includes(preferred)) return preferred;
+
   return ids.includes(DEFAULT_ACCOUNT_ID) ? DEFAULT_ACCOUNT_ID : ids[0] || DEFAULT_ACCOUNT_ID;
 }
 

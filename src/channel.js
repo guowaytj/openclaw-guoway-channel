@@ -16,7 +16,7 @@ import {
 import { createGuowayGateway } from './gateway.js';
 import { guowayOutbound } from './outbound.js';
 import { getBotApi } from './runtime-registry.js';
-import { maskId, normalizeTarget } from './util.js';
+import { isPlainObject, maskId, normalizeTarget } from './util.js';
 
 const meta = {
   id: CHANNEL_ID,
@@ -70,15 +70,30 @@ const guowayConfig = {
   deleteAccount: ({ cfg, accountId }) => {
     const section = cfg.channels?.[CHANNEL_ID];
     if (!section) return cfg;
+
+    const accounts = isPlainObject(section.accounts) ? { ...section.accounts } : {};
+
     if (!accountId || accountId === DEFAULT_ACCOUNT_ID) {
-      return updateChannelSection(cfg, null);
+      // 多账号配置下顶层 default 只是共享默认值，删除时不能连带删除 accounts
+      if (Object.keys(accounts).length === 0) return updateChannelSection(cfg, null);
+
+      const nextSection = { ...section };
+      delete nextSection.botId;
+      delete nextSection.botSecret;
+      if (nextSection.defaultAccount === DEFAULT_ACCOUNT_ID) delete nextSection.defaultAccount;
+      return updateChannelSection(cfg, nextSection);
     }
 
-    const accounts = { ...(section.accounts || {}) };
     delete accounts[accountId];
     const nextSection = { ...section };
-    if (Object.keys(accounts).length > 0) nextSection.accounts = accounts;
-    else delete nextSection.accounts;
+    if (Object.keys(accounts).length > 0) {
+      nextSection.accounts = accounts;
+      return updateChannelSection(cfg, nextSection);
+    }
+
+    delete nextSection.accounts;
+    // 没有其它账号，且顶层也没有独立凭证时，整段配置可以删除
+    if (!nextSection.botId && !nextSection.botSecret) return updateChannelSection(cfg, null);
     return updateChannelSection(cfg, nextSection);
   },
   // DM 白名单由 security.dm + inbound 自己处理；这里返回空列表，避免框架层做全局过滤。

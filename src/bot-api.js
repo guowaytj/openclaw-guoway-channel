@@ -96,11 +96,29 @@ export class BotApi {
     if (!text.trim()) throw new ApiError('回复内容为空');
 
     const chunks = chunkText(text, this.chunkLimit);
-    const baseId = clientMsgId ? String(clientMsgId).slice(0, 64) : '';
+    const rawId = clientMsgId ? String(clientMsgId) : '';
+    // 预留 -c<N> 后缀空间；服务端限制 client_msg_id 最长 64 字符
+    const baseId = rawId.slice(0, 56);
+    const usedIds = new Set();
+    const makeClientMsgId = (candidate) => {
+      let id = candidate.slice(0, 64);
+      let suffix = 1;
+      // 兜底去重：极端情况下原始 ID 可能与分块 ID 撞车
+      while (usedIds.has(id)) {
+        const tag = `-${suffix}`;
+        id = `${candidate.slice(0, 64 - tag.length)}${tag}`;
+        suffix += 1;
+      }
+      usedIds.add(id);
+      return id;
+    };
+
     let first = null;
     for (let i = 0; i < chunks.length; i++) {
-      // 服务端限制 client_msg_id 最长 64 字符；分块各自使用独立 ID 保证幂等
-      const id = baseId ? (i === 0 ? baseId : `${baseId}-c${i + 1}`.slice(0, 64)) : undefined;
+      // 分块各自使用独立 ID 保证幂等，且不会因截断退化成同一个 ID
+      const id = rawId
+        ? makeClientMsgId(i === 0 ? (rawId.length <= 64 ? rawId : baseId) : `${baseId}-c${i + 1}`)
+        : undefined;
       const data = await this.#sendOnce({
         sessionId,
         content: chunks[i],
