@@ -1,0 +1,143 @@
+{
+  "id": "guoway",
+  "name": "Guoway IM",
+  "description": "果唯云客服 OpenClaw Channel：接收访客消息交给 OpenClaw Agent，并把 Agent 回复发回访客。",
+  "channels": [
+    "guoway"
+  ],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  },
+  "channelConfigs": {
+    "guoway": {
+      "label": "Guoway IM",
+      "description": "果唯云客服访客消息渠道",
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "defaultAccount": {
+            "type": "string",
+            "description": "默认账号 ID；多账号时 status/CLI 默认选中该账号"
+          },
+          "name": {
+            "type": "string",
+            "description": "账号显示名称"
+          },
+          "baseUrl": {
+            "type": "string",
+            "default": "http://127.0.0.1:8080",
+            "description": "果唯云客服服务端地址，例如 https://kf.example.com"
+          },
+          "botId": {
+            "type": "string",
+            "description": "管理后台「AI 机器人」页面创建 Bot 后获取"
+          },
+          "botSecret": {
+            "type": "string",
+            "description": "创建 Bot 时仅展示一次，可在后台重置"
+          },
+          "dmPolicy": {
+            "type": "string",
+            "enum": [
+              "open",
+              "allowlist",
+              "closed"
+            ],
+            "default": "open",
+            "description": "open=所有访客可用；allowlist=仅 allowFrom 中的访客；closed=不接收"
+          },
+          "allowFrom": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "允许的访客 ID 或会话 ID（dmPolicy=allowlist 时生效）"
+          },
+          "autoTransferKeywords": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "命中任一关键词时直接转人工，不进入 Agent"
+          },
+          "transferOnUnsupported": {
+            "type": "boolean",
+            "default": true,
+            "description": "收到非文本消息时是否转人工"
+          },
+          "fallbackReply": {
+            "type": "string",
+            "description": "Agent 超时、异常或空回复时的兜底文案"
+          },
+          "fallbackOnEmpty": {
+            "type": "boolean",
+            "default": true,
+            "description": "Agent 返回空回复时是否发送兜底文案"
+          },
+          "replyTimeoutMs": {
+            "type": "integer",
+            "minimum": 5000,
+            "maximum": 43000,
+            "default": 38000,
+            "description": "等待 Agent 回复的超时时间，需小于服务端 45s 窗口"
+          },
+          "maxConcurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 64,
+            "default": 8,
+            "description": "不同会话之间的最大并发处理数"
+          },
+          "logLevel": {
+            "type": "string",
+            "enum": [
+              "debug",
+              "info",
+              "warn",
+              "error"
+            ],
+            "default": "info"
+          },
+          "accounts": {
+            "type": "object",
+            "description": "多 Bot 账号配置，键为 accountId；顶层字段作为默认值",
+            "additionalProperties": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "uiHints": {
+        "baseUrl": {
+          "label": "服务端地址"
+        },
+        "botId": {
+          "label": "Bot ID"
+        },
+        "botSecret": {
+          "label": "Bot 密钥",
+          "sensitive": true
+        },
+        "dmPolicy": {
+          "label": "私聊策略"
+        },
+        "allowFrom": {
+          "label": "访客白名单"
+        },
+        "autoTransferKeywords": {
+          "label": "转人工关键词"
+        },
+        "fallbackReply": {
+          "label": "兜底文案"
+        }
+      }
+    }
+  }
+}

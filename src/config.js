@@ -1,0 +1,183 @@
+/**
+ * 解析 OpenClaw 配置中的 `channels.guoway`。
+ *
+ * 支持两种形态：
+ *   1. 单账号：channels.guoway.{baseUrl, botId, botSecret}
+ *   2. 多账号：channels.guoway.accounts.<accountId>.{...}，顶层字段作为默认值
+ *
+ * 环境变量（GUOWAY_BASE_URL / GUOWAY_BOT_ID / GUOWAY_BOT_SECRET）只在配置缺失时兜底，
+ * 方便本地开发与自动化测试；生产环境应写在 openclaw.json 中。
+ */
+import {
+  isPlainObject,
+  pickBoolean,
+  pickInteger,
+  pickList,
+  pickString
+} from './util.js';
+
+export const CHANNEL_ID = 'guoway';
+export const DEFAULT_ACCOUNT_ID = 'default';
+
+const DEFAULT_BASE_URL = 'http://127.0.0.1:8080';
+const DEFAULT_KEYWORDS = ['转人工', '人工客服', '找人工', '人工'];
+const DEFAULT_FALLBACK =
+  '抱歉，智能助手暂时无法响应，已为您记录，请稍后再试或联系人工客服。';
+const DM_POLICIES = new Set(['open', 'allowlist', 'closed']);
+const LOG_LEVELS = new Set(['debug', 'info', 'warn', 'error']);
+
+function envString(name) {
+  return pickString(process.env?.[name]);
+}
+
+function readSection(cfg) {
+  const section = cfg?.channels?.[CHANNEL_ID];
+  return isPlainObject(section) ? section : {};
+}
+
+function readAccounts(section) {
+  return isPlainObject(section.accounts) ? section.accounts : {};
+}
+
+/** 合并顶层默认值与账号覆盖值；accounts 字段本身不参与合并。 */
+function mergeAccountConfig(section, accountId) {
+  const base = { ...section };
+  delete base.accounts;
+  delete base.defaultAccount;
+
+  const accounts = readAccounts(section);
+  const overlay = accounts[accountId];
+  if (isPlainObject(overlay)) return { ...base, ...overlay };
+
+  // accountId=default 时允许显式配置 accounts.default
+  if (accountId === DEFAULT_ACCOUNT_ID && isPlainObject(accounts.default)) {
+    return { ...base, ...accounts.default };
+  }
+  return base;
+}
+
+function normalizeBaseUrl(raw) {
+  const baseUrl = pickString(raw, DEFAULT_BASE_URL).replace(/\/+$/, '') || DEFAULT_BASE_URL;
+  try {
+    const url = new URL(baseUrl);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return { baseUrl, error: 'baseUrl 必须以 http:// 或 https:// 开头' };
+    }
+    return { baseUrl, error: '' };
+  } catch {
+    return { baseUrl, error: `baseUrl 不是合法 URL：${baseUrl}` };
+  }
+}
+
+/**
+ * @returns {{
+ *   accountId: string, name: string, enabled: boolean, configured: boolean,
+ *   configError: string, baseUrl: string, wsUrl: string, botId: string, botSecret: string,
+ *   dmPolicy: string, allowFrom: string[],
+ *   autoTransferKeywords: string[], transferOnUnsupported: boolean,
+ *   fallbackReply: string, fallbackOnEmpty: boolean, replyTimeoutMs: number,
+ *   maxConcurrency: number, logLevel: string,
+ *   reconnectMinMs: number, reconnectMaxMs: number
+ * }}
+ */
+export function resolveGuowayAccount(cfg, accountId = DEFAULT_ACCOUNT_ID) {
+  const normalizedId = pickString(accountId) || DEFAULT_ACCOUNT_ID;
+  const section = readSection(cfg);
+  const raw = mergeAccountConfig(section, normalizedId);
+
+  const { baseUrl, error: baseUrlError } = normalizeBaseUrl(
+    raw.baseUrl ?? envString('GUOWAY_BASE_URL')
+  );
+  const botId = pickString(raw.botId) || envString('GUOWAY_BOT_ID');
+  const botSecret = pickString(raw.botSecret) || envString('GUOWAY_BOT_SECRET');
+
+  const errors = [];
+  if (baseUrlError) errors.push(baseUrlError);
+  if (!botId) {
+    errors.push('缺少 botId（管理后台「AI 机器人」页面创建 Bot 后获取）');
+  }
+  if (!botSecret) {
+    errors.push('缺少 botSecret（创建 Bot 时仅展示一次，可在后台重置）');
+  }
+  if (raw.botSecret && typeof raw.botSecret !== 'string') {
+    errors.push('botSecret 目前仅支持字符串，请直接填写密钥或使用 GUOWAY_BOT_SECRET');
+  }
+
+  const policyRaw = pickString(raw.dmPolicy, 'open').toLowerCase();
+  const dmPolicy = DM_POLICIES.has(policyRaw) ? policyRaw : 'open';
+  const logLevelRaw = pickString(raw.logLevel, 'info').toLowerCase();
+  const logLevel = LOG_LEVELS.has(logLevelRaw) ? logLevelRaw : 'info';
+
+  const keywordsRaw = raw.autoTransferKeywords;
+  const autoTransferKeywords =
+    keywordsRaw === undefined
+      ? [...DEFAULT_KEYWORDS]
+      : pickList(keywordsRaw, []);
+
+  return {
+    accountId: normalizedId,
+    name: pickString(raw.name, 'Guoway IM') || 'Guoway IM',
+    enabled: pickBoolean(raw.enabled, true),
+    configured: errors.length === 0,
+    configError: errors.join('；'),
+    baseUrl,
+    wsUrl: `${baseUrl.replace(/^http/i, 'ws')}/ws`,
+    botId,
+    botSecret,
+    dmPolicy,
+    allowFrom: pickList(raw.allowFrom, []),
+    autoTransferKeywords,
+    transferOnUnsupported: pickBoolean(raw.transferOnUnsupported, true),
+    fallbackReply: pickString(raw.fallbackReply, DEFAULT_FALLBACK) || DEFAULT_FALLBACK,
+    fallbackOnEmpty: pickBoolean(raw.fallbackOnEmpty, true),
+    replyTimeoutMs: pickInteger(raw.replyTimeoutMs, 38000, 5000, 43000),
+    maxConcurrency: pickInteger(raw.maxConcurrency, 8, 1, 64),
+    logLevel,
+    reconnectMinMs: 1000,
+    reconnectMaxMs: 30000
+  };
+}
+
+/**
+ * 列出账号 ID。
+ *
+ * 与官方渠道插件保持一致：
+ *   - 配了 accounts 时只返回 accounts 中的 ID（顶层字段只是默认值，不算独立账号）；
+ *   - 没配 accounts 时返回 default；
+ *   - 完全没配置但存在环境变量凭证时也返回 default，方便本地纯环境变量运行。
+ */
+export function listGuowayAccountIds(cfg) {
+  const section = cfg?.channels?.[CHANNEL_ID];
+  if (!isPlainObject(section)) {
+    return envString('GUOWAY_BOT_ID') && envString('GUOWAY_BOT_SECRET')
+      ? [DEFAULT_ACCOUNT_ID]
+      : [];
+  }
+
+  const ids = Object.keys(readAccounts(section)).filter(Boolean);
+  if (ids.length === 0) return [DEFAULT_ACCOUNT_ID];
+  return ids.sort((a, b) => a.localeCompare(b));
+}
+
+export function defaultGuowayAccountId(cfg) {
+  const preferred = pickString(readSection(cfg).defaultAccount);
+  if (preferred) return preferred;
+
+  const ids = listGuowayAccountIds(cfg);
+  return ids.includes(DEFAULT_ACCOUNT_ID) ? DEFAULT_ACCOUNT_ID : ids[0] || DEFAULT_ACCOUNT_ID;
+}
+
+/** 状态/配置检查用：不返回 botSecret。 */
+export function inspectGuowayAccount(cfg, accountId) {
+  const account = resolveGuowayAccount(cfg, accountId);
+  return {
+    accountId: account.accountId,
+    name: account.name,
+    enabled: account.enabled,
+    configured: account.configured,
+    botId: account.botId,
+    baseUrl: account.baseUrl,
+    dmPolicy: account.dmPolicy,
+    configError: account.configError || null
+  };
+}

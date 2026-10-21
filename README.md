@@ -1,0 +1,249 @@
+# 果唯云客服 OpenClaw Channel 插件
+
+把果唯云客服的访客消息接入 [OpenClaw](https://openclaw.ai/) Agent：
+
+```
+访客 ──消息──▶ 果唯云客服 ──WS bot_message_receive──▶ 本插件 ──▶ OpenClaw Agent
+                    ▲                                                │
+                    └────────── POST /api/v1/bot/messages ◀──────────┘
+```
+
+插件是一个标准 OpenClaw 渠道插件，不侵入客服服务端，也不依赖任何闭源组件。
+
+## 特性
+
+- **零 SDK 依赖**：直接导出手写 `ChannelPlugin` 对象，不导入 `openclaw/plugin-sdk/*`，纯 ESM + `ws`，升级宿主不容易因编译产物变化而崩溃
+- **真实渠道语义**：`gateway.startAccount` 管理 Bot WebSocket 生命周期，`outbound.sendText` 支持 Agent 主动发消息
+- **45 秒窗口适配**：服务端只等 45s，插件默认 38s 发送兜底文案，可配置 5–43s
+- **只发最终回复**：`block` / `tool` 中间产物全部丢弃，避免访客收到碎片；兼容 `queuedFinal` 兜底
+- **会话级串行**：同一访客会话按顺序处理，不同会话并行，并发上限可配
+- **可靠投递**：`msg_id` 本地去重、`client_msg_id` 服务端幂等、长文本自动分块
+- **转人工**：关键词直达人工；非文本消息（图片/文件等）提示后转人工
+- **阶段过滤**：只处理机器人阶段（`serve_status=0` 且 `serve_type≠2`），已转人工/已关闭会话不再抢答
+- **连接自愈**：指数退避重连（1s–30s）、401 自动刷新 token、`bot_auth_revoked` 自动重建连接
+- **出站不打架**：主动发消息复用 Gateway 已建立的 `ImClient`，不会新建 WebSocket 把正在收消息的连接踢掉
+- **多账号**：一个插件进程可接多个 Bot
+
+## 要求
+
+| 依赖 | 版本 |
+| --- | --- |
+| OpenClaw | ≥ 2026.8.1（插件 SDK / 渠道运行时） |
+| Node.js | ≥ 22.12（由 OpenClaw 宿主提供） |
+| 果唯云客服 | 管理后台已创建并启用 AI 机器人，拿到 **Bot ID** / **Bot Secret** |
+
+> 本地只跑 `npm test` 时 Node 18+ 即可（使用内置 `node:test` 与 mock 服务，不需要真实客服服务端）。
+
+## 安装
+
+### 开发：软链安装
+
+```bash
+cd openclaw-guoway-channel
+npm install
+openclaw plugins install -l "$PWD"
+openclaw plugins inspect guoway --runtime --json
+```
+
+`-l` 会创建软链，改代码后重启 Gateway 即可生效。
+
+### 打包安装（推荐用于验收）
+
+```bash
+cd openclaw-guoway-channel
+npm pack --pack-destination /tmp
+openclaw plugins install npm-pack:/tmp/guoway-openclaw-guoway-1.0.0.tgz --force
+openclaw plugins inspect guoway --runtime --json
+```
+
+### 发布到 npm 后
+
+```bash
+openclaw plugins install @guoway/openclaw-guoway
+```
+
+> 如果插件未自动启用：`openclaw plugins enable guoway`。
+
+## 配置
+
+编辑 `~/.openclaw/openclaw.json`（Windows：`C:\Users\<用户名>\.openclaw\openclaw.json`）：
+
+```json
+{
+  "channels": {
+    "guoway": {
+      "enabled": true,
+      "baseUrl": "https://kf.example.com",
+      "botId": "bot_xxxxxxxx",
+      "botSecret": "secret_xxxxxxxx",
+      "dmPolicy": "open"
+    }
+  }
+}
+```
+
+保存后重启 Gateway：
+
+```bash
+openclaw gateway restart
+```
+
+日志出现 `[guoway][default] Bot 已连接` 即接入成功。
+
+### 多账号
+
+顶层字段作为默认值，`accounts.<accountId>` 覆盖。**一旦配置了 `accounts`，只有其中的账号会启动**，顶层凭证不会额外启动一个 `default` 账号。
+
+可以用 `defaultAccount` 指定多账号时的默认账号（影响 `channels status` 等默认选中的账号）：
+
+```json
+{
+  "channels": {
+    "guoway": {
+      "baseUrl": "https://kf.example.com",
+      "defaultAccount": "sales",
+      "accounts": {
+        "sales": { "botId": "bot_sales", "botSecret": "secret_sales" },
+        "support": { "botId": "bot_support", "botSecret": "secret_support" }
+      }
+    }
+  }
+}
+```
+
+账号内可以继续覆盖 `dmPolicy`、`allowFrom`、`autoTransferKeywords`、`fallbackReply` 等任意顶层字段：
+
+```json
+{
+  "accounts": {
+    "sales": {
+      "botId": "bot_sales",
+      "botSecret": "secret_sales",
+      "dmPolicy": "allowlist",
+      "allowFrom": ["<visitorId 或 sessionId>"]
+    }
+  }
+}
+```
+
+账号 ID 会出现在日志和 `openclaw channels status` 中。每个账号对应一条 Bot WebSocket。
+
+### 环境变量兜底
+
+以下变量只在配置缺省时使用，适合本地开发：
+
+```bash
+export GUOWAY_BASE_URL=http://127.0.0.1:8080
+export GUOWAY_BOT_ID=bot_xxx
+export GUOWAY_BOT_SECRET=secret_xxx
+```
+
+生产环境建议写在 `openclaw.json` 中，避免进程环境泄漏密钥。
+
+### 配置项
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | boolean | `true` | 是否启动该账号 |
+| `defaultAccount` | string | 第一个账号 | 多账号时默认选中的账号 ID |
+| `name` | string | `Guoway IM` | 账号显示名称 |
+| `baseUrl` | string | `http://127.0.0.1:8080` | 客服服务端地址，支持 http/https |
+| `botId` | string | — | 必填，机器人 ID |
+| `botSecret` | string | — | 必填，机器人密钥（仅创建时展示一次） |
+| `dmPolicy` | string | `open` | `open` 全部访客；`allowlist` 仅白名单；`closed` 不接收 |
+| `allowFrom` | string[] | `[]` | 白名单，匹配 `visitor_id` 或 `session_id` |
+| `autoTransferKeywords` | string[] | `["转人工","人工客服","找人工","人工"]` | 命中即转人工；设为 `[]` 关闭 |
+| `transferOnUnsupported` | boolean | `true` | 收到非文本消息时是否转人工 |
+| `fallbackReply` | string | 内置文案 | Agent 超时/异常/空回复时的兜底 |
+| `fallbackOnEmpty` | boolean | `true` | Agent 返回空回复时是否发兜底 |
+| `replyTimeoutMs` | integer | `38000` | 等待 Agent 的超时，范围 5000–43000 |
+| `maxConcurrency` | integer | `8` | 不同会话之间的最大并发 |
+| `logLevel` | string | `info` | `debug` / `info` / `warn` / `error` |
+
+## 使用
+
+1. 启动 Gateway：`openclaw gateway`
+2. 访客在网页/小程序发起咨询，Agent 自动接管并回复
+3. 查看渠道状态：
+
+   ```bash
+   openclaw channels status
+   ```
+
+   插件实现了 `probeAccount`，宿主执行探测时会调用 `GET /api/v1/bot/ping` 验证凭证与在线状态。
+4. Agent 主动发消息时，`message` 工具的 `target` 传访客会话 ID（也兼容 `guoway:<sessionId>`、`session:<sessionId>`）。
+
+## 行为与限制
+
+- **45s 回复窗口**：服务端超时后会回退内置机器人或兜底提示。插件默认 38s 发兜底，务必保持 `replyTimeoutMs < 45000`。
+- **同一 Bot 单活连接**：服务端只保留最新一条 WebSocket，多实例/多插件同时连同一 Bot 会互相踢下线。
+- **机器人阶段**：只处理 `serve_status=0` 且 `serve_type≠2` 的消息；访客已转人工或会话关闭后，服务端返回 409，插件静默停止回复。
+- **非文本消息**：图片、文件、语音等不会下载，只发送提示文案并按 `transferOnUnsupported` 转人工。
+- **回复形态**：只发送 Agent 的最终文本，长文本按 2000 字自动分块；不支持媒体、表情回应、编辑消息。
+- **白名单**：`dmPolicy=allowlist` 时，`allowFrom` 可填 `visitor_id` 或 `session_id`（不区分大小写）。
+- **会话映射**：一个访客会话对应 OpenClaw 的一个 direct peer，会话键由 `visitor session_id` 决定；同一访客重新开会话会得到新的上下文。
+
+## 本地测试
+
+```bash
+npm test
+```
+
+测试使用 `test/mock-bot.mjs`（真实 HTTP + WebSocket mock），不需要启动客服服务端。覆盖：
+
+- 配置解析：单/多账号合并、URL 校验、超时钳制、密钥不外泄
+- 工具函数：目标规范化、长文本分块、ID 脱敏
+- 插件入口：`api.registerChannel` 注册、`tool-discovery` 模式跳过
+- 入站：只发 `final`、`msg_id` 去重、阶段过滤、关键词转人工、非文本提示、超时兜底、`queuedFinal`、409 静默、白名单
+- 端到端：Gateway 建立 WS → 收访客消息 → Agent final → HTTP 回复；授权吊销后自动重连
+- 出站：`sendText` 主动发消息返回 conversation target
+- 状态：`probeAccount` 返回 Bot 在线信息
+
+## 目录结构
+
+```
+openclaw-guoway-channel/
+├── index.js                插件入口：api.registerChannel({ plugin })
+├── src/
+│   ├── channel.js          ChannelPlugin 定义（meta/config/security/status/gateway/outbound）
+│   ├── gateway.js          账号生命周期：连接、状态、停止
+│   ├── inbound.js          入站过滤、排队、分发、兜底、转人工
+│   ├── outbound.js         出站 sendText
+│   ├── im-client.js        Bot WebSocket 客户端（认证、重连、通知）
+│   ├── bot-api.js          Bot HTTP 客户端（token、发消息、转人工、历史、ping）
+│   ├── runtime-registry.js 运行中客户端与 HTTP 客户端缓存
+│   ├── config.js           channels.guoway 配置解析
+│   ├── queue.js            会话级串行 + 全局并发队列
+│   ├── logger.js           宿主 logger 适配与脱敏
+│   ├── util.js             URL/目标/分块/脱敏工具
+│   └── uuid.js             UUID v7
+├── test/
+│   ├── mock-bot.mjs        HTTP + WebSocket mock
+│   └── channel.test.mjs    单元 + 端到端测试
+├── openclaw.plugin.json    插件清单与配置 schema
+└── package.json
+```
+
+## 故障排查
+
+| 现象 | 排查方向 |
+| --- | --- |
+| 启动报「配置不完整」 | 检查 `baseUrl` / `botId` / `botSecret`；`baseUrl` 必须以 http(s) 开头 |
+| 连接刚建立就被断开 | 同一 Bot 是否被另一个插件实例/旧进程占用（单活连接） |
+| 收不到访客消息 | Bot 是否启用；访客是否处于机器人阶段；`baseUrl` 是否指向正确环境 |
+| 回复 401 | `botSecret` 是否被重置；插件会自动刷新 token 并重试一次 |
+| 回复 409 | 会话已转人工/已关闭，属于正常竞态，插件会停止机器人回复 |
+| Agent 有输出但访客没收到 | 只发送 `kind=final`；检查是否被判定为中间块；查看 Gateway 日志中的「已回复访客」 |
+| 访客总是收到兜底文案 | Agent 处理超过 `replyTimeoutMs`（默认 38s），优化提示词/工具或降低耗时 |
+
+日志前缀统一为 `[guoway][<accountId>]`，`debug` 级别可看到重复消息、阶段过滤与重连细节。
+
+## 开源与授权
+
+- 本插件以 MIT 协议开源，见 [LICENSE](./LICENSE)。
+- 插件只调用果唯云客服公开的 Bot HTTP / WebSocket 协议；客服服务端本身不开源。
+- 请勿在 Issue 中粘贴真实的 `botSecret`、访客手机号或聊天内容。
+
+## License
+
+MIT © 2026 果唯网络科技 (Guoway)

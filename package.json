@@ -1,0 +1,79 @@
+{
+  "name": "@guoway/openclaw-guoway",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "src/",
+    "openclaw.plugin.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "description": "果唯云客服 OpenClaw Channel 插件：把访客消息接入 OpenClaw Agent，并把回复发回访客。",
+  "license": "MIT",
+  "author": "Guoway",
+  "keywords": [
+    "openclaw",
+    "openclaw-plugin",
+    "openclaw-channel",
+    "guoway",
+    "customer-service",
+    "chatbot",
+    "channel"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://gitee.com/templi/openclaw-guoway-channel.git"
+  },
+  "homepage": "https://gitee.com/templi/openclaw-guoway-channel",
+  "bugs": {
+    "url": "https://gitee.com/templi/openclaw-guoway-channel/issues"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "peerDependencies": {
+    "openclaw": ">=2026.8.1"
+  },
+  "peerDependenciesMeta": {
+    "openclaw": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "openclaw": {
+    "extensions": [
+      "./index.js"
+    ],
+    "channels": [
+      "guoway"
+    ],
+    "installDependencies": true,
+    "channel": {
+      "id": "guoway",
+      "label": "Guoway IM",
+      "selectionLabel": "Guoway IM (果唯云客服)",
+      "docsPath": "/channels/guoway",
+      "docsLabel": "guoway",
+      "blurb": "果唯云客服访客消息渠道，通过 Bot WebSocket 接入，由 OpenClaw Agent 自动回复。",
+      "aliases": [
+        "guoway-kf"
+      ],
+      "order": 80,
+      "quickstartAllowFrom": true
+    },
+    "compat": {
+      "pluginApi": ">=2026.8.1"
+    }
+  }
+}

@@ -1,0 +1,182 @@
+/**
+ * 果唯云客服 Bot HTTP 协议客户端。
+ *
+ * 只负责 HTTP：换取 token、发送消息、转人工、拉取历史、健康探测。
+ * WebSocket 连接由 ImClient 负责，出站场景（没有运行中的 Gateway）也能独立使用。
+ */
+import { chunkText, maskId } from './util.js';
+
+export class ApiError extends Error {
+  constructor(message, { status = 0, code = 0 } = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export class BotApi {
+  constructor({ baseUrl, botId, botSecret, log, timeoutMs = 15000, chunkLimit = 2000 }) {
+    this.baseUrl = String(baseUrl || '').replace(/\/+$/, '');
+    this.botId = String(botId || '');
+    this.botSecret = String(botSecret || '');
+    this.log = log;
+    this.timeoutMs = timeoutMs;
+    this.chunkLimit = chunkLimit;
+    this.token = '';
+  }
+
+  async fetchToken() {
+    const data = await this.request('/api/v1/bot/token', {
+      method: 'POST',
+      auth: false,
+      body: { bot_id: this.botId, bot_secret: this.botSecret }
+    });
+    if (!data?.token) throw new ApiError('token 接口未返回 token');
+    this.token = data.token;
+    this.log?.info?.('已获取 Bot token', { bot_id: maskId(this.botId) });
+    return this.token;
+  }
+
+  async request(path, { method = 'GET', body, auth = true, timeoutMs = this.timeoutMs } = {}) {
+    // token 在计时器启动前获取，避免换 token 的耗时挤占业务请求的超时预算
+    if (auth && !this.token) await this.fetchToken();
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const headers = { Accept: 'application/json' };
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
+      if (auth) headers.Authorization = `Bearer ${this.token}`;
+
+      const res = await fetch(`${this.baseUrl}${path}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller.signal
+      });
+
+      const text = await res.text();
+      let json = {};
+      try {
+        json = text ? JSON.parse(text) : {};
+      } catch {
+        throw new ApiError(`接口返回非 JSON（HTTP ${res.status}）`, { status: res.status });
+      }
+
+      if (!res.ok) {
+        throw new ApiError(json.message || `HTTP ${res.status}`, {
+          status: res.status,
+          code: Number(json.code || 0)
+        });
+      }
+      if (json.code !== 0 && json.code !== 200) {
+        throw new ApiError(json.message || `业务错误 code=${json.code}`, {
+          status: res.status,
+          code: Number(json.code || 0)
+        });
+      }
+      return json.data ?? {};
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        throw new ApiError(`请求超时：${path}`, { status: 0 });
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * 发送文本回复。长文本自动分块，每块使用独立的 client_msg_id 保证幂等。
+   * @returns {Promise<{ msg_id?: string, session_id?: string, chunks: number }>}
+   */
+  async sendMessage({ sessionId, content, msgType = 1, clientMsgId }) {
+    const text = String(content ?? '');
+    if (!text.trim()) throw new ApiError('回复内容为空');
+
+    const chunks = chunkText(text, this.chunkLimit);
+    const baseId = clientMsgId ? String(clientMsgId).slice(0, 64) : '';
+    let first = null;
+    for (let i = 0; i < chunks.length; i++) {
+      // 服务端限制 client_msg_id 最长 64 字符；分块各自使用独立 ID 保证幂等
+      const id = baseId ? (i === 0 ? baseId : `${baseId}-c${i + 1}`.slice(0, 64)) : undefined;
+      const data = await this.#sendOnce({
+        sessionId,
+        content: chunks[i],
+        msgType,
+        clientMsgId: id
+      });
+      if (!first) first = data;
+    }
+    return { ...(first || {}), chunks: chunks.length };
+  }
+
+  async #sendOnce({ sessionId, content, msgType, clientMsgId }) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await this.request('/api/v1/bot/messages', {
+          method: 'POST',
+          body: {
+            session_id: sessionId,
+            content,
+            msg_type: msgType,
+            client_msg_id: clientMsgId
+          }
+        });
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401 && attempt === 0) {
+          this.log?.warn?.('发送消息遇到 401，刷新 token 后重试', {
+            session_id: maskId(sessionId)
+          });
+          this.token = '';
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new ApiError('发送消息失败：重试后仍未成功');
+  }
+
+  async transferToHuman(sessionId) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await this.request(
+          `/api/v1/bot/sessions/${encodeURIComponent(sessionId)}/transfer`,
+          { method: 'POST', body: {} }
+        );
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401 && attempt === 0) {
+          this.token = '';
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new ApiError('转人工失败：重试后仍未成功');
+  }
+
+  async getMessages(sessionId, { page = 1, pageSize = 20 } = {}) {
+    const qs = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
+    const data = await this.request(
+      `/api/v1/bot/sessions/${encodeURIComponent(sessionId)}/messages?${qs.toString()}`
+    );
+    return Array.isArray(data.list) ? data.list : [];
+  }
+
+  /** 健康检查：验证凭证并返回 Bot 在线状态；token 失效时自动刷新重试一次。 */
+  async ping({ timeoutMs } = {}) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await this.request('/api/v1/bot/ping', { timeoutMs });
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401 && attempt === 0) {
+          this.token = '';
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new ApiError('ping 失败：重试后仍未成功');
+  }
+}
