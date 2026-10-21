@@ -8,7 +8,10 @@
 import { BotApi } from './bot-api.js';
 
 const clients = new Map();
+// key -> { api, lastUsedAt }：HTTP-only 客户端也要回收，避免账号改名/换地址后
+// 残留携带旧 token 的实例。
 const idleApis = new Map();
+const IDLE_API_TTL_MS = 10 * 60 * 1000;
 
 function apiKey(account) {
   return `${account.accountId}\u0000${account.baseUrl}\u0000${account.botId}`;
@@ -18,6 +21,12 @@ function dropIdleApis(accountId) {
   const prefix = `${accountId}\u0000`;
   for (const key of idleApis.keys()) {
     if (key.startsWith(prefix)) idleApis.delete(key);
+  }
+}
+
+function pruneIdleApis(now) {
+  for (const [key, entry] of idleApis) {
+    if (now - entry.lastUsedAt > IDLE_API_TTL_MS) idleApis.delete(key);
   }
 }
 
@@ -44,21 +53,29 @@ export function getBotApi(account) {
   const running = clients.get(account.accountId);
   if (running) return running.api;
 
+  const now = Date.now();
+  pruneIdleApis(now);
+
   const key = apiKey(account);
-  let api = idleApis.get(key);
+  let entry = idleApis.get(key);
   // 密钥轮换后必须重新换 token，否则会一直用旧凭证
-  if (api && api.botSecret !== account.botSecret) {
+  if (entry && entry.api.botSecret !== account.botSecret) {
     idleApis.delete(key);
-    api = undefined;
+    entry = undefined;
   }
-  if (!api) {
-    api = new BotApi({
-      baseUrl: account.baseUrl,
-      botId: account.botId,
-      botSecret: account.botSecret,
-      log: null
-    });
-    idleApis.set(key, api);
+  if (!entry) {
+    entry = {
+      api: new BotApi({
+        baseUrl: account.baseUrl,
+        botId: account.botId,
+        botSecret: account.botSecret,
+        log: null
+      }),
+      lastUsedAt: now
+    };
+    idleApis.set(key, entry);
+  } else {
+    entry.lastUsedAt = now;
   }
-  return api;
+  return entry.api;
 }

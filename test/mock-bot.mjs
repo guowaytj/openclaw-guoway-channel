@@ -220,6 +220,17 @@ export async function startMockBot({ botId = 'bot-mock', botSecret = 'secret-moc
       const frame = JSON.stringify({ type: 'notify', event: 'bot_auth_revoked', data: {} });
       for (const socket of sockets) socket.send(frame);
     },
+    // 模拟另一个实例连上来把当前连接踢下线
+    kickAll: () => {
+      for (const socket of sockets) {
+        try {
+          socket.terminate();
+        } catch {
+          /* 忽略 */
+        }
+      }
+      sockets.clear();
+    },
     close: async () => {
       for (const socket of sockets) {
         try {

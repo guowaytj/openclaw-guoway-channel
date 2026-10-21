@@ -16,7 +16,7 @@ import {
 import { createGuowayGateway } from './gateway.js';
 import { guowayOutbound } from './outbound.js';
 import { getBotApi } from './runtime-registry.js';
-import { isPlainObject, maskId, normalizeTarget } from './util.js';
+import { isPlainObject, maskId, normalizeTarget, pickString } from './util.js';
 
 const meta = {
   id: CHANNEL_ID,
@@ -58,12 +58,15 @@ const guowayConfig = {
   }),
   setAccountEnabled: ({ cfg, accountId, enabled }) => {
     const section = { ...(cfg.channels?.[CHANNEL_ID] || {}) };
-    if (!accountId || accountId === DEFAULT_ACCOUNT_ID) {
-      section.enabled = enabled;
-    } else {
-      const accounts = { ...(section.accounts || {}) };
-      accounts[accountId] = { ...(accounts[accountId] || {}), enabled };
+    const targetId = pickString(accountId) || DEFAULT_ACCOUNT_ID;
+    const accounts = isPlainObject(section.accounts) ? { ...section.accounts } : null;
+    // 显式账号（含 accounts.default）的开关写在账号里，
+    // 避免污染其他账号继承的顶层默认值
+    if (accounts && Object.prototype.hasOwnProperty.call(accounts, targetId)) {
+      accounts[targetId] = { ...(accounts[targetId] || {}), enabled };
       section.accounts = accounts;
+    } else {
+      section.enabled = enabled;
     }
     return updateChannelSection(cfg, section);
   },
@@ -71,29 +74,43 @@ const guowayConfig = {
     const section = cfg.channels?.[CHANNEL_ID];
     if (!section) return cfg;
 
+    const targetId = pickString(accountId) || DEFAULT_ACCOUNT_ID;
     const accounts = isPlainObject(section.accounts) ? { ...section.accounts } : {};
+    const nextSection = { ...section };
 
-    if (!accountId || accountId === DEFAULT_ACCOUNT_ID) {
-      // 多账号配置下顶层 default 只是共享默认值，删除时不能连带删除 accounts
-      if (Object.keys(accounts).length === 0) return updateChannelSection(cfg, null);
+    // 无论 default 还是具名账号，都先删除 accounts 下的同名定义；
+    // 否则 accounts.default 这种显式配置永远删不掉。
+    delete accounts[targetId];
 
-      const nextSection = { ...section };
+    if (targetId === DEFAULT_ACCOUNT_ID) {
+      // 顶层 botId/botSecret 就是 default 账号的凭证来源
       delete nextSection.botId;
       delete nextSection.botSecret;
-      if (nextSection.defaultAccount === DEFAULT_ACCOUNT_ID) delete nextSection.defaultAccount;
-      return updateChannelSection(cfg, nextSection);
+      // 顶层 enabled 是 default 的开关，也是其他账号继承的默认值：
+      // 删除 default 时把当前生效值下放给未显式配置的账号，再移除顶层字段，
+      // 避免剩余账号被意外启用或禁用
+      const inheritedEnabled = nextSection.enabled !== false;
+      delete nextSection.enabled;
+      if (!inheritedEnabled) {
+        for (const [id, value] of Object.entries(accounts)) {
+          if (isPlainObject(value) && value.enabled === undefined) {
+            accounts[id] = { ...value, enabled: false };
+          }
+        }
+      }
     }
 
-    delete accounts[accountId];
-    const nextSection = { ...section };
-    if (Object.keys(accounts).length > 0) {
-      nextSection.accounts = accounts;
-      return updateChannelSection(cfg, nextSection);
-    }
+    if (Object.keys(accounts).length > 0) nextSection.accounts = accounts;
+    else delete nextSection.accounts;
 
-    delete nextSection.accounts;
+    // 清理指向已删除账号的 defaultAccount，避免配置里留下脏字段
+    if (nextSection.defaultAccount === targetId) delete nextSection.defaultAccount;
+
+    const hasAccounts = Object.keys(nextSection.accounts || {}).length > 0;
     // 没有其它账号，且顶层也没有独立凭证时，整段配置可以删除
-    if (!nextSection.botId && !nextSection.botSecret) return updateChannelSection(cfg, null);
+    if (!hasAccounts && !nextSection.botId && !nextSection.botSecret) {
+      return updateChannelSection(cfg, null);
+    }
     return updateChannelSection(cfg, nextSection);
   },
   // DM 白名单由 security.dm + inbound 自己处理；这里返回空列表，避免框架层做全局过滤。

@@ -26,11 +26,12 @@ export class BotApi {
     this.token = '';
   }
 
-  async fetchToken() {
+  async fetchToken({ timeoutMs = this.timeoutMs } = {}) {
     const data = await this.request('/api/v1/bot/token', {
       method: 'POST',
       auth: false,
-      body: { bot_id: this.botId, bot_secret: this.botSecret }
+      body: { bot_id: this.botId, bot_secret: this.botSecret },
+      timeoutMs
     });
     if (!data?.token) throw new ApiError('token 接口未返回 token');
     this.token = data.token;
@@ -39,8 +40,9 @@ export class BotApi {
   }
 
   async request(path, { method = 'GET', body, auth = true, timeoutMs = this.timeoutMs } = {}) {
-    // token 在计时器启动前获取，避免换 token 的耗时挤占业务请求的超时预算
-    if (auth && !this.token) await this.fetchToken();
+    // token 在计时器启动前获取，避免换 token 的耗时挤占业务请求的超时预算；
+    // 发送阶段换 token 同样受剩余窗口约束。
+    if (auth && !this.token) await this.fetchToken({ timeoutMs });
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -89,9 +91,17 @@ export class BotApi {
 
   /**
    * 发送文本回复。长文本自动分块，每块使用独立的 client_msg_id 保证幂等。
+   * timeoutMs/deadline 用于把发送阶段控制在服务端回复窗口内。
    * @returns {Promise<{ msg_id?: string, session_id?: string, chunks: number }>}
    */
-  async sendMessage({ sessionId, content, msgType = 1, clientMsgId }) {
+  async sendMessage({
+    sessionId,
+    content,
+    msgType = 1,
+    clientMsgId,
+    timeoutMs = this.timeoutMs,
+    deadline
+  }) {
     const text = String(content ?? '');
     if (!text.trim()) throw new ApiError('回复内容为空');
 
@@ -115,22 +125,33 @@ export class BotApi {
 
     let first = null;
     for (let i = 0; i < chunks.length; i++) {
+      // 越过硬窗口后不再发送剩余分块：服务端内置兜底已经生效，继续发只会造成双重答案
+      if (Number.isFinite(deadline) && Date.now() >= deadline) {
+        const err = new ApiError('已超过回复窗口，停止发送剩余分块', { status: 0 });
+        err.windowExpired = true;
+        throw err;
+      }
       // 分块各自使用独立 ID 保证幂等，且不会因截断退化成同一个 ID
       const id = rawId
         ? makeClientMsgId(i === 0 ? (rawId.length <= 64 ? rawId : baseId) : `${baseId}-c${i + 1}`)
         : undefined;
+      // 每块都按当前剩余窗口重新计算超时，避免多块叠加把总耗时推过硬窗口
+      const chunkTimeoutMs = Number.isFinite(deadline)
+        ? Math.max(1, Math.min(timeoutMs, deadline - Date.now()))
+        : timeoutMs;
       const data = await this.#sendOnce({
         sessionId,
         content: chunks[i],
         msgType,
-        clientMsgId: id
+        clientMsgId: id,
+        timeoutMs: chunkTimeoutMs
       });
       if (!first) first = data;
     }
     return { ...(first || {}), chunks: chunks.length };
   }
 
-  async #sendOnce({ sessionId, content, msgType, clientMsgId }) {
+  async #sendOnce({ sessionId, content, msgType, clientMsgId, timeoutMs }) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         return await this.request('/api/v1/bot/messages', {
@@ -140,7 +161,8 @@ export class BotApi {
             content,
             msg_type: msgType,
             client_msg_id: clientMsgId
-          }
+          },
+          timeoutMs
         });
       } catch (err) {
         if (err instanceof ApiError && err.status === 401 && attempt === 0) {

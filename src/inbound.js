@@ -14,6 +14,13 @@ import { maskId } from './util.js';
 const DEDUP_TTL_MS = 10 * 60 * 1000;
 const DEDUP_MAX = 5000;
 const UNSUPPORTED_MESSAGE_HINT = '已收到您的文件/图片，正在为您转接人工客服，请稍候。';
+// 服务端 45s 硬窗口对发送阶段同样有效：超过后内置兜底已回复，
+// 插件再发就会形成“双重答案”，因此发送前必须再检查一次。
+const HARD_REPLY_WINDOW_MS = 45000;
+const WINDOW_SAFETY_MS = 500;
+const SEND_TIMEOUT_MS = 15000;
+// 剩余窗口不足 1s 时不再尝试发送，否则 HTTP 超时会直接越过硬窗口
+const MIN_REMAINING_SEND_MS = 1000;
 
 function toTimestamp(value) {
   const ts = Date.parse(String(value ?? ''));
@@ -61,8 +68,27 @@ export function createInboundHandler({
     duplicates: 0,
     replied: 0,
     failed: 0,
-    transferred: 0
+    transferred: 0,
+    expired: 0,
+    degraded: 0
   };
+
+  // 超时后仍在后台运行的 dispatch：用它阻止同一会话并发跑两轮 Agent，
+  // 并把全局悬挂轮次限制在可预期范围内（每会话最多一个）。
+  const staleDispatches = new Map();
+  const maxStaleDispatches = Math.max(4, Number(account.maxConcurrency || 8) * 2);
+  // 进行中的轮次可被 dispose 立即结束，避免停止账号后任务仍占住队列
+  const activeReleases = new Set();
+  let disposed = false;
+
+  /** 停止接收新消息：丢弃排队任务，并让在飞轮次立即结束（不再回复访客）。 */
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    for (const release of [...activeReleases]) release(new Error('inbound disposed'));
+    activeReleases.clear();
+    queue.clear(new Error('inbound disposed'));
+  }
 
   function isDuplicate(msgId) {
     const now = Date.now();
@@ -105,13 +131,38 @@ export function createInboundHandler({
     }
   }
 
-  async function sendReply(sessionId, msgId, text, index) {
+  async function sendReply(sessionId, msgId, text, index, hardDeadline) {
     const content = String(text || '').trim();
-    if (!content) return false;
+    if (!content || disposed) return false;
+
+    // 发送阶段同样受服务端 45s 硬窗口约束：剩余时间不足时直接放弃，
+    // 避免内置兜底已经回复、插件又补一条“双重答案”。
+    const remainingMs = Number.isFinite(hardDeadline)
+      ? hardDeadline - Date.now()
+      : SEND_TIMEOUT_MS;
+    if (remainingMs < MIN_REMAINING_SEND_MS) {
+      stats.expired += 1;
+      log.warn('回复窗口已过，放弃发送', {
+        session_id: maskId(sessionId),
+        msg_id: maskId(msgId),
+        part: index,
+        remaining_ms: Math.round(remainingMs)
+      });
+      return false;
+    }
 
     const clientMsgId = index <= 1 ? msgId : `${msgId}-f${index}`;
+    // HTTP 超时不能超出剩余窗口，避免发送阶段把总耗时拖过 45s
+    const timeoutMs = Math.min(SEND_TIMEOUT_MS, remainingMs);
     try {
-      await sendMessage({ sessionId, content, msgType: 1, clientMsgId });
+      await sendMessage({
+        sessionId,
+        content,
+        msgType: 1,
+        clientMsgId,
+        timeoutMs,
+        deadline: hardDeadline
+      });
       stats.replied += 1;
       log.info('已回复访客', {
         session_id: maskId(sessionId),
@@ -121,6 +172,16 @@ export function createInboundHandler({
       });
       return true;
     } catch (err) {
+      // 分块发送途中越过硬窗口：剩余分块不再发送，也不算失败
+      if (err?.windowExpired) {
+        stats.expired += 1;
+        log.warn('回复窗口已过，停止发送剩余分块', {
+          session_id: maskId(sessionId),
+          msg_id: maskId(msgId),
+          part: index
+        });
+        return false;
+      }
       // 409：会话已转人工/已关闭，Bot 不能再回复，属于正常竞态
       if (err?.status === 409) {
         log.info('会话已转人工或已关闭，停止 Bot 回复', {
@@ -141,8 +202,10 @@ export function createInboundHandler({
     text,
     visitorName,
     visitorId,
-    deadline
+    deadline,
+    hardDeadline
   ) {
+    if (disposed) return;
     const rt = runtime;
     if (!rt?.channel?.routing || !rt?.channel?.reply || !rt?.channel?.session) {
       throw new Error('OpenClaw channel runtime 不可用（缺少 routing/reply/session 适配器）');
@@ -154,19 +217,18 @@ export function createInboundHandler({
     }
 
     // 45s 窗口从消息到达服务端开始计时，排队等待也消耗预算。
-    // 排队已耗尽预算时不再调用 Agent，避免服务端已用兜底 FAQ 回复后又出现第二个答案。
+    // 预算耗尽时不再调用 Agent，直接给访客一个确定性答复，避免再无谓占用模型资源。
     const remainingMs = Number.isFinite(deadline)
       ? deadline - Date.now()
       : account.replyTimeoutMs;
     if (remainingMs <= 0) {
-      log.warn('消息排队已超过回复窗口，直接发送兜底文案', {
+      log.warn('回复预算已耗尽（排队耗时过长），直接发送兜底文案', {
         session_id: maskId(sessionId),
         msg_id: maskId(msgId),
-        reply_timeout_ms: account.replyTimeoutMs
+        budget_ms: account.replyTimeoutMs,
+        remaining_ms: Math.round(remainingMs)
       });
-      await sendReply(sessionId, msgId, account.fallbackReply, 1).catch((err) =>
-        log.error('发送兜底文案失败', { session_id: maskId(sessionId), err })
-      );
+      await sendReply(sessionId, msgId, account.fallbackReply, 1, hardDeadline);
       return;
     }
 
@@ -176,6 +238,29 @@ export function createInboundHandler({
       accountId: account.accountId,
       peer: { kind: 'direct', id: sessionId }
     });
+
+    // 上一轮 dispatch 超时后可能仍在后台运行：同一会话再来消息时直接兜底，
+    // 保证同一个 sessionKey 不会并发跑两轮 Agent。
+    if (staleDispatches.has(route.sessionKey)) {
+      stats.degraded += 1;
+      log.warn('上一轮 Agent 仍未结束，本轮直接发送兜底文案', {
+        session_id: maskId(sessionId),
+        msg_id: maskId(msgId),
+        stale_sessions: staleDispatches.size
+      });
+      await sendReply(sessionId, msgId, account.fallbackReply, 1, hardDeadline);
+      return;
+    }
+    // 全局悬挂轮次过多时暂停调用 Agent，避免模型配额与内存无界增长
+    if (staleDispatches.size >= maxStaleDispatches) {
+      stats.degraded += 1;
+      log.error('悬挂的 Agent 轮次过多，暂停调用 Agent', {
+        stale_sessions: staleDispatches.size,
+        max_stale: maxStaleDispatches
+      });
+      await sendReply(sessionId, msgId, account.fallbackReply, 1, hardDeadline);
+      return;
+    }
 
     const storePath = rt.channel.session.resolveStorePath?.(cfg.session?.store, {
       agentId: route.agentId
@@ -211,11 +296,21 @@ export function createInboundHandler({
     let stopped = false;
     let timer = null;
     let rejectDeadline;
+    let released = false;
     const deadlinePromise = new Promise((_, reject) => {
       rejectDeadline = reject;
     });
     // 提前返回时也要消费超时 rejection，避免 unhandledRejection
     deadlinePromise.catch(() => {});
+
+    // 登记本轮释放函数：dispose 时立即结束，避免停止账号后任务仍占住队列
+    const release = (err) => {
+      if (released) return;
+      released = true;
+      activeReleases.delete(release);
+      rejectDeadline(err);
+    };
+    activeReleases.add(release);
 
     const clearReplyTimer = () => {
       if (timer) {
@@ -225,7 +320,7 @@ export function createInboundHandler({
     };
 
     timer = setTimeout(() => {
-      if (stopped) return;
+      if (stopped || released) return;
       timedOut = true;
       if (finalCount === 0) {
         log.warn('等待 Agent 回复超时，发送兜底文案', {
@@ -233,14 +328,22 @@ export function createInboundHandler({
           msg_id: maskId(msgId),
           timeout_ms: account.replyTimeoutMs
         });
-        void sendReply(sessionId, msgId, account.fallbackReply, 1).catch(() => {});
+        // 兜底发送完成后再释放队列，保证同会话回复顺序；
+        // 发送失败也必须释放，不能把队列卡死。
+        sendReply(sessionId, msgId, account.fallbackReply, 1, hardDeadline).then(
+          () => release(new Error('Agent 回复超时')),
+          (err) => {
+            log.error('发送超时兜底失败', { session_id: maskId(sessionId), err });
+            release(new Error('Agent 回复超时'));
+          }
+        );
       } else {
         log.warn('Agent 已回复但未结束，提前释放会话队列', {
           session_id: maskId(sessionId),
           msg_id: maskId(msgId)
         });
+        release(new Error('Agent 回复超时'));
       }
-      rejectDeadline(new Error('Agent 回复超时'));
     }, Math.max(1, remainingMs));
     timer.unref?.();
 
@@ -268,6 +371,11 @@ export function createInboundHandler({
         recordPromise.catch(() => {});
         await Promise.race([recordPromise, deadlinePromise]);
       } catch (err) {
+        // dispose 也会 reject deadlinePromise，不能误判为“存储失败”继续调 Agent
+        if (disposed) {
+          clearReplyTimer();
+          return;
+        }
         if (timedOut) {
           clearReplyTimer();
           return;
@@ -279,13 +387,13 @@ export function createInboundHandler({
       log.warn('当前 OpenClaw 版本缺少 recordInboundSession，会话上下文可能不连续');
     }
 
-    if (timedOut) {
+    if (timedOut || disposed) {
       clearReplyTimer();
       return;
     }
 
     const deliver = async (payload, info) => {
-      if (stopped || timedOut) return;
+      if (disposed || stopped || timedOut) return;
       if (!payload || payload.isReasoning === true) return;
       // tool / block 都是中间产物，只发最终回复，避免访客收到多段碎片
       if (info?.kind && info.kind !== 'final') return;
@@ -296,7 +404,7 @@ export function createInboundHandler({
       finalCount += 1;
       // 不在这里取消截止计时器：dispatch 可能在 final 之后继续挂起，
       // 仍需由计时器释放会话队列；正常结束时由 finally 清理。
-      await sendReply(sessionId, msgId, replyText, finalCount);
+      await sendReply(sessionId, msgId, replyText, finalCount, hardDeadline);
     };
 
     let dispatchResult;
@@ -314,8 +422,17 @@ export function createInboundHandler({
       );
       // 超时后 dispatch 仍可能继续运行并在之后 reject，提前消费避免 unhandledRejection
       dispatchPromise.catch(() => {});
+      // 登记未结束的 dispatch：超时释放队列后，同会话新消息据此降级，不并发调用 Agent
+      staleDispatches.set(route.sessionKey, dispatchPromise);
+      const clearStale = () => {
+        if (staleDispatches.get(route.sessionKey) === dispatchPromise) {
+          staleDispatches.delete(route.sessionKey);
+        }
+      };
+      dispatchPromise.then(clearStale, clearStale);
       dispatchResult = await Promise.race([dispatchPromise, deadlinePromise]);
     } catch (err) {
+      if (disposed) return;
       if (timedOut) {
         log.warn('Agent 处理超时，本轮已提前结束', {
           session_id: maskId(sessionId),
@@ -327,11 +444,12 @@ export function createInboundHandler({
       stats.failed += 1;
       log.error('Agent 处理失败', { session_id: maskId(sessionId), err });
       if (finalCount === 0) {
-        await sendReply(sessionId, msgId, account.fallbackReply, 1).catch(() => {});
+        await sendReply(sessionId, msgId, account.fallbackReply, 1, hardDeadline).catch(() => {});
       }
       return;
     } finally {
       clearReplyTimer();
+      activeReleases.delete(release);
     }
 
     stopped = true;
@@ -340,7 +458,7 @@ export function createInboundHandler({
     // 某些版本只通过 queuedFinal 返回最终文本，deliver 不会收到 final
     const queued = normalizeQueuedFinal(dispatchResult?.queuedFinal);
     if (queued) {
-      await sendReply(sessionId, msgId, queued, 1).catch((err) =>
+      await sendReply(sessionId, msgId, queued, 1, hardDeadline).catch((err) =>
         log.error('发送 queuedFinal 失败', { session_id: maskId(sessionId), err })
       );
       return;
@@ -348,13 +466,14 @@ export function createInboundHandler({
 
     if (account.fallbackOnEmpty) {
       log.warn('Agent 返回空回复，发送兜底文案', { session_id: maskId(sessionId) });
-      await sendReply(sessionId, msgId, account.fallbackReply, 1).catch((err) =>
+      await sendReply(sessionId, msgId, account.fallbackReply, 1, hardDeadline).catch((err) =>
         log.error('发送兜底文案失败', { session_id: maskId(sessionId), err })
       );
     }
   }
 
-  async function processMessage(data, deadline) {
+  async function processMessage(data, deadline, hardDeadline) {
+    if (disposed) return;
     const msgId = String(data?.msg_id || '');
     const sessionId = String(data?.session_id || '');
     if (!msgId || !sessionId) {
@@ -390,7 +509,9 @@ export function createInboundHandler({
 
     // 非文本消息：给出提示并按配置转人工
     if (msgType !== 1 && msgType !== 6) {
-      await sendReply(sessionId, msgId, UNSUPPORTED_MESSAGE_HINT, 1).catch(() => {});
+      await sendReply(sessionId, msgId, UNSUPPORTED_MESSAGE_HINT, 1, hardDeadline).catch(
+        () => {}
+      );
       if (account.transferOnUnsupported) {
         await transfer(sessionId, 'unsupported_message_type');
       }
@@ -408,10 +529,20 @@ export function createInboundHandler({
       return;
     }
 
-    await dispatchToAgent(data, sessionId, msgId, text, visitorName, visitorId, deadline);
+    await dispatchToAgent(
+      data,
+      sessionId,
+      msgId,
+      text,
+      visitorName,
+      visitorId,
+      deadline,
+      hardDeadline
+    );
   }
 
   function handle(data) {
+    if (disposed) return;
     const msgId = String(data?.msg_id || '');
     const sessionId = String(data?.session_id || '');
     if (!msgId || !sessionId) {
@@ -426,11 +557,17 @@ export function createInboundHandler({
       return;
     }
 
-    // 截止时间从消息到达时开始计算，排队等待不能顺延服务端 45s 回复窗口
+    // 截止时间从消息到达时开始计算，排队等待不能顺延服务端 45s 回复窗口；
+    // hardDeadline 是发送阶段也不能越过的硬限制。
     const deadline = Date.now() + account.replyTimeoutMs;
+    const hardDeadline =
+      deadline - account.replyTimeoutMs + HARD_REPLY_WINDOW_MS - WINDOW_SAFETY_MS;
     queue
-      .run(sessionId, () => processMessage(data, deadline))
+      .run(sessionId, () => processMessage(data, deadline, hardDeadline))
       .catch((err) => {
+        if (disposed) return;
+        // 处理异常时回滚去重标记，允许服务端重推后重新处理
+        seen.delete(msgId);
         stats.failed += 1;
         log.error('处理访客消息失败', {
           session_id: maskId(sessionId),
@@ -440,5 +577,5 @@ export function createInboundHandler({
       });
   }
 
-  return { handle, stats, queue };
+  return { handle, stats, queue, dispose };
 }

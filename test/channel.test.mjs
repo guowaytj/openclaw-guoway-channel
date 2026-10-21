@@ -63,9 +63,10 @@ function createFakeRuntime({
   reply = null,
   noDeliver = false,
   queuedFinal,
-  hang = false
+  hang = false,
+  captureDeliver = false
 } = {}) {
-  const calls = { finalized: [], recorded: [], dispatched: [] };
+  const calls = { finalized: [], recorded: [], dispatched: [], deliver: null };
 
   const runtime = {
     channel: {
@@ -89,6 +90,7 @@ function createFakeRuntime({
         },
         dispatchReplyWithBufferedBlockDispatcher: async ({ ctx, dispatcherOptions }) => {
           calls.dispatched.push(ctx);
+          if (captureDeliver) calls.deliver = dispatcherOptions.deliver;
           if (hang) return new Promise(() => {});
           if (!noDeliver) {
             // 中间块必须被插件丢弃，不能发给访客
@@ -262,6 +264,65 @@ test('配置：删除 default 账号保留 accounts 下的其他账号', () => {
   assert.equal(cleaned.channels?.guoway, undefined);
 });
 
+test('配置：删除 accounts.default 显式账号', () => {
+  const cfg = {
+    channels: {
+      guoway: {
+        defaultAccount: 'default',
+        accounts: {
+          default: { botId: 'bot-default', botSecret: 'secret-default' },
+          sales: { botId: 'bot-sales', botSecret: 'secret-sales' }
+        }
+      }
+    }
+  };
+
+  assert.deepEqual(listGuowayAccountIds(cfg), ['default', 'sales']);
+  const next = guowayPlugin.config.deleteAccount({ cfg, accountId: 'default' });
+
+  assert.equal(next.channels.guoway.accounts.default, undefined);
+  assert.equal(next.channels.guoway.accounts.sales.botId, 'bot-sales');
+  assert.equal(next.channels.guoway.defaultAccount, undefined);
+  assert.deepEqual(listGuowayAccountIds(next), ['sales']);
+  assert.equal(defaultGuowayAccountId(next), 'sales');
+  // 删除后 default 不能再解析出可运行的幽灵账号
+  assert.equal(resolveGuowayAccount(next, 'default').botId, '');
+});
+
+test('配置：删除 default 时保留其他账号的禁用状态', () => {
+  const cfg = {
+    channels: {
+      guoway: {
+        enabled: false,
+        accounts: { sales: { botId: 'bot-sales', botSecret: 'secret-sales' } }
+      }
+    }
+  };
+
+  const next = guowayPlugin.config.deleteAccount({ cfg, accountId: 'default' });
+  assert.equal(next.channels.guoway.enabled, undefined);
+  assert.equal(next.channels.guoway.accounts.sales.enabled, false);
+  assert.equal(resolveGuowayAccount(next, 'sales').enabled, false);
+});
+
+test('配置：删除非 default 账号时清理指向它的 defaultAccount', () => {
+  const cfg = {
+    channels: {
+      guoway: {
+        defaultAccount: 'sales',
+        accounts: {
+          sales: { botId: 'bot-sales', botSecret: 'secret-sales' },
+          support: { botId: 'bot-support', botSecret: 'secret-support' }
+        }
+      }
+    }
+  };
+
+  const next = guowayPlugin.config.deleteAccount({ cfg, accountId: 'sales' });
+  assert.equal(next.channels.guoway.defaultAccount, undefined);
+  assert.deepEqual(listGuowayAccountIds(next), ['support']);
+});
+
 test('工具：目标规范化、长文本分块与日志脱敏', () => {
   assert.equal(normalizeTarget(' guoway:abc '), 'abc');
   assert.equal(normalizeTarget('SESSION:xyz'), 'xyz');
@@ -381,7 +442,10 @@ test('入站：Agent 悬挂超时后释放会话队列', async () => {
 
   inbound.handle(makeMessage({ msg_id: 'timeout-2' }));
   await waitFor(() => sends.length === 2);
-  assert.equal(calls.dispatched.length, 2);
+  // 上一轮 dispatch 仍悬挂：同会话第二条消息直接兜底，不能再并发调 Agent
+  assert.equal(sends[1].content, '稍后再试');
+  assert.equal(calls.dispatched.length, 1);
+  assert.equal(inbound.stats.degraded, 1);
   await waitFor(() => inbound.queue.status.active === 0);
 });
 
@@ -437,6 +501,78 @@ test('入站：dmPolicy=allowlist 只放行白名单访客', async () => {
 
   inbound.handle(makeMessage({ msg_id: 'allow-2', visitor_id: 'visitor-ok' }));
   await waitFor(() => sends.length === 1);
+});
+
+test('入站：超时计时器使用剩余预算，不重置完整窗口', async () => {
+  const { inbound, sends } = createUnitInbound({
+    accountPatch: { replyTimeoutMs: 400, fallbackReply: '剩余预算兜底' },
+    runtimeOptions: { hang: true }
+  });
+
+  const startedAt = Date.now();
+  // 先占住会话 200ms，剩余预算约 200ms；若错误地按完整预算计时，兜底会晚到约 600ms
+  inbound.queue.run('sess-1', () => sleep(200)).catch(() => {});
+  inbound.handle(makeMessage({ msg_id: 'remain-1' }));
+  await waitFor(() => sends.length === 1, { timeout: 2000 });
+  const elapsed = Date.now() - startedAt;
+
+  assert.equal(sends[0].content, '剩余预算兜底');
+  assert.ok(elapsed < 520, `兜底耗时 ${elapsed}ms，疑似未按剩余预算计时`);
+});
+
+test('入站：超时后迟到的 final 不再发送', async () => {
+  const { inbound, sends, calls } = createUnitInbound({
+    accountPatch: { replyTimeoutMs: 80, fallbackReply: '超时兜底' },
+    runtimeOptions: { hang: true, captureDeliver: true }
+  });
+
+  inbound.handle(makeMessage({ msg_id: 'late-final-1' }));
+  await waitFor(() => sends.length === 1);
+  assert.equal(sends[0].content, '超时兜底');
+  assert.ok(calls.deliver);
+
+  // 超时后 dispatch 可能仍会 deliver final，必须被丢弃
+  await calls.deliver({ text: '迟到的最终回复' }, { kind: 'final' });
+  await sleep(120);
+  assert.equal(sends.length, 1);
+});
+
+test('入站：悬挂轮次达到上限后跨会话也降级', async () => {
+  const { inbound, sends, calls } = createUnitInbound({
+    accountPatch: { replyTimeoutMs: 40, fallbackReply: '系统繁忙', maxConcurrency: 2 },
+    runtimeOptions: { hang: true }
+  });
+
+  // maxStaleDispatches = max(4, maxConcurrency * 2) = 4
+  for (let i = 1; i <= 4; i++) {
+    inbound.handle(makeMessage({ msg_id: `busy-${i}`, session_id: `sess-busy-${i}` }));
+    await waitFor(() => sends.length === i);
+  }
+  assert.equal(calls.dispatched.length, 4);
+
+  inbound.handle(makeMessage({ msg_id: 'busy-5', session_id: 'sess-busy-5' }));
+  await waitFor(() => sends.length === 5);
+  assert.equal(calls.dispatched.length, 4);
+  assert.ok(inbound.stats.degraded >= 1);
+});
+
+test('入站：dispose 后丢弃排队任务并停止在飞回复', async () => {
+  const { inbound, sends, calls } = createUnitInbound({
+    accountPatch: { replyTimeoutMs: 500, fallbackReply: '兜底' },
+    runtimeOptions: { hang: true }
+  });
+
+  inbound.handle(makeMessage({ msg_id: 'dispose-1' }));
+  await waitFor(() => calls.dispatched.length === 1);
+
+  inbound.dispose();
+  await sleep(200);
+  assert.equal(sends.length, 0);
+  await waitFor(() => inbound.queue.status.active === 0);
+
+  inbound.handle(makeMessage({ msg_id: 'dispose-2' }));
+  await sleep(100);
+  assert.equal(sends.length, 0);
 });
 
 // ------------------------------------------------------------------ 端到端
@@ -497,6 +633,42 @@ test('端到端：Bot 授权吊销后自动重连', async (t) => {
   const cfg = makeCfg(bot.baseUrl);
   const { runtime } = createFakeRuntime();
   const status = {};
+  const lifecycleHistory = [];
+
+  const handle = await guowayPlugin.gateway.startAccount({
+    cfg,
+    accountId: 'default',
+    channelRuntime: runtime,
+    setStatus: (patch) => {
+      Object.assign(status, patch);
+      if (patch.lifecycle) lifecycleHistory.push(patch.lifecycle);
+    },
+    getStatus: () => status,
+    log: silentLog
+  });
+  t.after(() => handle.stop());
+
+  await bot.waitForConnection();
+  bot.pushAuthRevoked();
+  // 吊销后先保持 blocked，不能被 close 回调覆盖成 recovering
+  await waitFor(() => status.lifecycle === 'blocked');
+  const blockedIndex = lifecycleHistory.indexOf('blocked');
+  await bot.waitForReconnect(2);
+  await waitFor(() => status.connected === true);
+  assert.equal(bot.state.connections >= 2, true);
+
+  // blocked 之后到重连成功之间不得出现 recovering
+  const afterBlocked = lifecycleHistory.slice(blockedIndex + 1);
+  assert.equal(afterBlocked.includes('recovering'), false);
+});
+
+test('端到端：stop 后排队与在飞消息不再回复访客', async (t) => {
+  const bot = await startMockBot();
+  t.after(() => bot.close());
+
+  const cfg = makeCfg(bot.baseUrl, { replyTimeoutMs: 500 });
+  const { runtime } = createFakeRuntime({ hang: true });
+  const status = {};
 
   const handle = await guowayPlugin.gateway.startAccount({
     cfg,
@@ -509,12 +681,46 @@ test('端到端：Bot 授权吊销后自动重连', async (t) => {
   t.after(() => handle.stop());
 
   await bot.waitForConnection();
-  bot.pushAuthRevoked();
-  // 吊销后先保持 blocked，不能被 close 回调覆盖成 recovering
-  await waitFor(() => status.lifecycle === 'blocked');
-  await bot.waitForReconnect(2);
   await waitFor(() => status.connected === true);
-  assert.equal(bot.state.connections >= 2, true);
+
+  bot.pushMessage(makeMessage({ msg_id: 'stop-inflight-1', content: '在飞消息' }));
+  await sleep(100);
+  await handle.stop();
+  await sleep(300);
+  assert.equal(bot.state.sends.length, 0);
+  assert.equal(status.lifecycle, 'stopped');
+
+  bot.pushMessage(makeMessage({ msg_id: 'stop-after-1', content: '停止后消息' }));
+  await sleep(200);
+  assert.equal(bot.state.sends.length, 0);
+});
+
+test('端到端：重复 stop 幂等且状态保持 stopped', async (t) => {
+  const bot = await startMockBot();
+  t.after(() => bot.close());
+
+  const { runtime } = createFakeRuntime();
+  const status = {};
+  const handle = await guowayPlugin.gateway.startAccount({
+    cfg: makeCfg(bot.baseUrl),
+    accountId: 'default',
+    channelRuntime: runtime,
+    setStatus: (patch) => Object.assign(status, patch),
+    getStatus: () => status,
+    log: silentLog
+  });
+  t.after(() => handle.stop());
+
+  await bot.waitForConnection();
+  await waitFor(() => status.connected === true);
+
+  await handle.stop();
+  const lastStopAt = status.lastStopAt;
+  await handle.stop();
+
+  assert.equal(status.lifecycle, 'stopped');
+  assert.equal(status.running, false);
+  assert.equal(status.lastStopAt, lastStopAt);
 });
 
 test('客户端：stop 后可以重新 start', async (t) => {
@@ -534,6 +740,52 @@ test('客户端：stop 后可以重新 start', async (t) => {
 
   assert.equal(bot.state.connections >= 2, true);
   await client.stop();
+});
+
+test('客户端：重连退避等待可被 stop 立即唤醒', async () => {
+  const account = {
+    ...resolveGuowayAccount(makeCfg('http://127.0.0.1:1'), 'default'),
+    reconnectMinMs: 5000,
+    reconnectMaxMs: 5000
+  };
+  const client = new ImClient(account, { log: silentLog });
+  client.start().catch(() => {});
+  // 连接被拒后进入 5s 退避等待
+  await sleep(100);
+
+  const startedAt = Date.now();
+  await client.stop();
+  assert.ok(Date.now() - startedAt < 1000, 'stop 未能立即唤醒重连等待');
+});
+
+test('客户端：连接反复被抢占后熔断并上报 blocked', async (t) => {
+  const bot = await startMockBot();
+  t.after(() => bot.close());
+
+  const account = {
+    ...resolveGuowayAccount(makeCfg(bot.baseUrl), 'default'),
+    reconnectMinMs: 10,
+    reconnectMaxMs: 40
+  };
+  let blockedReason = '';
+  const client = new ImClient(account, {
+    log: silentLog,
+    onBlocked: (reason) => {
+      blockedReason = reason;
+    }
+  });
+  t.after(() => client.stop());
+
+  client.start().catch(() => {});
+  // 每次连接成功后立即踢掉，模拟另一个实例抢占同一 Bot
+  for (let i = 0; i < 5; i++) {
+    await bot.waitForReconnect(i + 1);
+    bot.kickAll();
+  }
+
+  await waitFor(() => blockedReason !== '', { timeout: 5000 });
+  assert.match(blockedReason, /多个实例/);
+  assert.equal(client.stopping, true);
 });
 
 // ------------------------------------------------------------------ 出站 / 状态
@@ -581,6 +833,28 @@ test('分块：64 字符 client_msg_id 不会因截断产生重复', async (t) =
   assert.equal(ids[0], clientMsgId);
   assert.equal(new Set(ids).size, ids.length);
   for (const id of ids) assert.ok(id.length <= 64);
+});
+
+test('发送：超过回复窗口后停止发送并标记 windowExpired', async (t) => {
+  const bot = await startMockBot();
+  t.after(() => bot.close());
+
+  const api = new BotApi({
+    baseUrl: bot.baseUrl,
+    botId: bot.botId,
+    botSecret: bot.botSecret
+  });
+
+  await assert.rejects(
+    api.sendMessage({
+      sessionId: 'sess-window',
+      content: 'a'.repeat(2500),
+      clientMsgId: 'window-1',
+      deadline: Date.now() - 1
+    }),
+    (err) => err?.windowExpired === true
+  );
+  assert.equal(bot.state.sends.length, 0);
 });
 
 test('运行时：注册/注销运行客户端会清理独立 HTTP 客户端缓存', () => {

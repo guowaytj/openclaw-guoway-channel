@@ -45,14 +45,19 @@ export function createGuowayGateway() {
       }
 
       const patchStatus = (patch) => {
-        if (typeof ctx.setStatus !== 'function') return;
-        const current = typeof ctx.getStatus === 'function' ? ctx.getStatus() || {} : {};
-        ctx.setStatus({ ...current, ...patch, accountId: account.accountId });
+        // 本地快照是唯一权威状态：不依赖宿主 getStatus 的同步性（异步写入时
+        // 会把 blocked 误判成 ready，进而被 close 回调改回 recovering）
+        statusCache = { ...statusCache, ...patch, accountId: account.accountId };
+        if (typeof ctx.setStatus === 'function') ctx.setStatus({ ...statusCache });
       };
 
       const queue = new KeyedQueue({ concurrency: account.maxConcurrency });
       let client;
       let stopped = false;
+      // 授权吊销后直到重连成功前，close 回调不得改写 lifecycle
+      let authBlocked = false;
+      // 保留宿主启动时已有的字段，后续以本地快照为准
+      let statusCache = typeof ctx.getStatus === 'function' ? { ...(ctx.getStatus() || {}) } : {};
 
       const inbound = createInboundHandler({
         cfg: ctx.cfg,
@@ -73,6 +78,7 @@ export function createGuowayGateway() {
         },
         onConnect: () => {
           if (stopped) return;
+          authBlocked = false;
           patchStatus({
             running: true,
             connected: true,
@@ -85,16 +91,25 @@ export function createGuowayGateway() {
         onDisconnect: () => {
           if (stopped) return;
           // 授权吊销后的 close 不能把 blocked 覆盖成 recovering
-          const current = typeof ctx.getStatus === 'function' ? ctx.getStatus() || {} : {};
-          if (current.lifecycle === 'blocked') return;
+          if (authBlocked) return;
           patchStatus({ connected: false, lifecycle: 'recovering' });
         },
         onAuthRevoked: () => {
           if (stopped) return;
+          authBlocked = true;
           patchStatus({
             connected: false,
             lifecycle: 'blocked',
             lastError: 'Bot 授权已被吊销（禁用/删除/重置密钥）'
+          });
+        },
+        onBlocked: (reason) => {
+          if (stopped) return;
+          authBlocked = true;
+          patchStatus({
+            connected: false,
+            lifecycle: 'blocked',
+            lastError: reason
           });
         }
       });
@@ -122,6 +137,8 @@ export function createGuowayGateway() {
         max_concurrency: account.maxConcurrency
       });
 
+      // 防御性兜底：runLoop 内部自愈，正常不会 reject；blocked 状态由
+      // onAuthRevoked / onBlocked 上报，这里只处理意外的循环崩溃。
       client.start().catch((err) => {
         if (stopped) return;
         log.error('Bot 客户端主循环异常退出', { err });
@@ -137,6 +154,8 @@ export function createGuowayGateway() {
         if (stopped) return;
         stopped = true;
         log.info('正在停止 Bot 客户端');
+        // 先静默入站：丢弃排队任务，并阻止在飞轮次继续回复访客
+        inbound.dispose();
         unregisterRuntimeClient(account.accountId, client);
         try {
           await client.stop();

@@ -12,14 +12,18 @@ import { ApiError, BotApi } from './bot-api.js';
 import { maskId, sleep } from './util.js';
 import { uuidv7 } from './uuid.js';
 
+// 连续多次“连上就被踢”视为多实例占用同一 Bot，熔断后不再无休止互踢
+const MAX_REPLACED_RETRIES = 5;
+
 export class ImClient {
-  constructor(account, { onMessage, onConnect, onDisconnect, onAuthRevoked, log } = {}) {
+  constructor(account, { onMessage, onConnect, onDisconnect, onAuthRevoked, onBlocked, log } = {}) {
     this.cfg = account;
     this.log = log;
     this.onMessage = onMessage;
     this.onConnect = onConnect;
     this.onDisconnect = onDisconnect;
     this.onAuthRevoked = onAuthRevoked;
+    this.onBlocked = onBlocked;
 
     this.http = new BotApi({
       baseUrl: account.baseUrl,
@@ -37,6 +41,8 @@ export class ImClient {
     this.expectedClose = false;
     this.reconnectWake = null;
     this.reconnectDelay = account.reconnectMinMs;
+    // 连续被其他实例抢占的次数
+    this.replacedCount = 0;
 
     this.stats = {
       connects: 0,
@@ -55,6 +61,9 @@ export class ImClient {
   start() {
     if (this.loopPromise) return this.loopPromise;
     this.stopping = false;
+    // 运维重启（stop 后 start）要从最短退避重新开始，并重置互踢计数
+    this.reconnectDelay = this.cfg.reconnectMinMs;
+    this.replacedCount = 0;
     const runId = ++this.runId;
     const loop = this.runLoop(runId);
     this.loopPromise = loop;
@@ -123,13 +132,28 @@ export class ImClient {
 
       let delay;
       if (result?.likelyReplaced) {
-        // 两个实例同时连同一个 Bot 会互相踢下线；固定长退避，避免 1Hz 互踢
+        this.replacedCount += 1;
+        if (this.replacedCount >= MAX_REPLACED_RETRIES) {
+          this.log?.error?.('检测到多个实例占用同一 Bot，停止自动重连', {
+            attempts: this.replacedCount
+          });
+          this.stopping = true;
+          try {
+            this.onBlocked?.('检测到多个实例占用同一 Bot，已停止自动重连');
+          } catch (err) {
+            this.log?.warn?.('onBlocked 回调异常', { err });
+          }
+          break;
+        }
+        // 两个实例同时连同一个 Bot 会互相踢下线；长退避 + 抖动，避免周期稳定的互踢
         this.reconnectDelay = this.cfg.reconnectMaxMs;
-        delay = this.cfg.reconnectMaxMs;
+        delay = Math.round(this.cfg.reconnectMaxMs * (0.8 + Math.random() * 0.4));
         this.log?.warn?.('连接建立后立即被关闭，疑似其他实例占用同一 Bot，延长重连', {
-          delay_ms: delay
+          delay_ms: delay,
+          consecutive: this.replacedCount
         });
       } else {
+        this.replacedCount = 0;
         if (result && (result.durationMs >= 5000 || result.hadMessages)) {
           this.reconnectDelay = this.cfg.reconnectMinMs;
         }

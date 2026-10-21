@@ -46,14 +46,21 @@ export class KeyedQueue {
           });
       };
       if (this.active < this.concurrency) execute();
-      else this.pending.push(execute);
+      else this.pending.push({ execute, cancel: reject });
     });
   }
 
   pump() {
     while (this.active < this.concurrency && this.pending.length > 0) {
-      this.pending.shift()();
+      this.pending.shift().execute();
     }
+  }
+
+  /** 丢弃所有尚未开始的任务；正在执行的任务不受影响。 */
+  clear(reason = new Error('queue cleared')) {
+    const pending = this.pending;
+    this.pending = [];
+    for (const entry of pending) entry.cancel(reason);
   }
 
   get status() {
