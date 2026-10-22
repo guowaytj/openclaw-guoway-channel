@@ -1,5 +1,7 @@
 # 果唯云客服 OpenClaw Channel 插件
 
+> 官网：[https://kf.guoway.net](https://kf.guoway.net) — 果唯云客服，一站式全渠道智能客服系统，支持网站、App、小程序、微信公众号等渠道接入。
+
 把果唯云客服的访客消息接入 [OpenClaw](https://openclaw.ai/) Agent：
 
 ```
