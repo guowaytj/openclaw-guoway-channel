@@ -73,7 +73,7 @@ openclaw plugins install @guoway/openclaw-guoway
   "channels": {
     "guoway": {
       "enabled": true,
-      "baseUrl": "https://kf.example.com",
+      "baseUrl": "https://kf.guoway.net",
       "botId": "bot_xxxxxxxx",
       "botSecret": "secret_xxxxxxxx",
       "dmPolicy": "open"
@@ -100,7 +100,7 @@ openclaw gateway restart
 {
   "channels": {
     "guoway": {
-      "baseUrl": "https://kf.example.com",
+      "baseUrl": "https://kf.guoway.net",
       "defaultAccount": "sales",
       "accounts": {
         "sales": { "botId": "bot_sales", "botSecret": "secret_sales" },
@@ -133,7 +133,7 @@ openclaw gateway restart
 以下变量只在配置缺省时使用，适合本地开发：
 
 ```bash
-export GUOWAY_BASE_URL=http://127.0.0.1:8080
+export GUOWAY_BASE_URL=https://kf.guoway.net
 export GUOWAY_BOT_ID=bot_xxx
 export GUOWAY_BOT_SECRET=secret_xxx
 ```
@@ -147,7 +147,7 @@ export GUOWAY_BOT_SECRET=secret_xxx
 | `enabled` | boolean | `true` | 是否启动该账号 |
 | `defaultAccount` | string | 第一个账号 | 多账号时默认选中的账号 ID |
 | `name` | string | `Guoway IM` | 账号显示名称 |
-| `baseUrl` | string | `http://127.0.0.1:8080` | 客服服务端地址，支持 http/https |
+| `baseUrl` | string | `https://kf.guoway.net` | 客服服务端地址，支持 http/https |
 | `botId` | string | — | 必填，机器人 ID |
 | `botSecret` | string | — | 必填，机器人密钥（仅创建时展示一次） |
 | `dmPolicy` | string | `open` | `open` 全部访客；`allowlist` 仅白名单；`closed` 不接收 |

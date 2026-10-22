@@ -19,7 +19,7 @@ import {
 export const CHANNEL_ID = 'guoway';
 export const DEFAULT_ACCOUNT_ID = 'default';
 
-const DEFAULT_BASE_URL = 'http://127.0.0.1:8080';
+const DEFAULT_BASE_URL = 'https://kf.guoway.net';
 const DEFAULT_KEYWORDS = ['转人工', '人工客服', '找人工', '人工'];
 const DEFAULT_FALLBACK =
   '抱歉，智能助手暂时无法响应，已为您记录，请稍后再试或联系人工客服。';

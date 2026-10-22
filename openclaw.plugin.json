@@ -32,8 +32,8 @@
           },
           "baseUrl": {
             "type": "string",
-            "default": "http://127.0.0.1:8080",
-            "description": "果唯云客服服务端地址，例如 https://kf.example.com"
+            "default": "https://kf.guoway.net",
+            "description": "果唯云客服服务端地址，默认 https://kf.guoway.net"
           },
           "botId": {
             "type": "string",
