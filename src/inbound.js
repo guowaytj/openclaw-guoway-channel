@@ -206,11 +206,12 @@ export function createInboundHandler({
     hardDeadline
   ) {
     if (disposed) return;
-    const rt = runtime;
-    if (!rt?.channel?.routing || !rt?.channel?.reply || !rt?.channel?.session) {
+    // 兼容两种注入结构：2026.10.x 顶层直出 routing/reply/session，旧版为 { channel } 嵌套
+    const rt = runtime?.channel ?? runtime;
+    if (!rt?.routing || !rt?.reply || !rt?.session) {
       throw new Error('OpenClaw channel runtime 不可用（缺少 routing/reply/session 适配器）');
     }
-    if (typeof rt.channel.reply.dispatchReplyWithBufferedBlockDispatcher !== 'function') {
+    if (typeof rt.reply.dispatchReplyWithBufferedBlockDispatcher !== 'function') {
       throw new Error(
         '当前 OpenClaw 版本缺少 dispatchReplyWithBufferedBlockDispatcher，请升级 OpenClaw'
       );
@@ -232,7 +233,7 @@ export function createInboundHandler({
       return;
     }
 
-    const route = rt.channel.routing.resolveAgentRoute({
+    const route = rt.routing.resolveAgentRoute({
       cfg,
       channel: CHANNEL_ID,
       accountId: account.accountId,
@@ -262,7 +263,7 @@ export function createInboundHandler({
       return;
     }
 
-    const storePath = rt.channel.session.resolveStorePath?.(cfg.session?.store, {
+    const storePath = rt.session.resolveStorePath?.(cfg.session?.store, {
       agentId: route.agentId
     });
 
@@ -270,7 +271,7 @@ export function createInboundHandler({
     const conversationLabel = `${visitorName || '访客'} (${sessionId})`;
     const body = `[果唯云客服] ${visitorName || '访客'} (visitor=${senderId}, session=${sessionId}):\n${text}`;
 
-    const inboundCtx = rt.channel.reply.finalizeInboundContext({
+    const inboundCtx = rt.reply.finalizeInboundContext({
       Body: body,
       RawBody: text,
       CommandBody: text,
@@ -347,10 +348,10 @@ export function createInboundHandler({
     }, Math.max(1, remainingMs));
     timer.unref?.();
 
-    if (typeof rt.channel.session.recordInboundSession === 'function') {
+    if (typeof rt.session.recordInboundSession === 'function') {
       try {
         const recordPromise = Promise.resolve(
-          rt.channel.session.recordInboundSession({
+          rt.session.recordInboundSession({
             storePath,
             sessionKey: inboundCtx.SessionKey || route.sessionKey,
             ctx: inboundCtx,
@@ -410,7 +411,7 @@ export function createInboundHandler({
     let dispatchResult;
     try {
       const dispatchPromise = Promise.resolve(
-        rt.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
+        rt.reply.dispatchReplyWithBufferedBlockDispatcher({
           ctx: inboundCtx,
           cfg,
           dispatcherOptions: {

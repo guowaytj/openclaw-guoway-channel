@@ -37,10 +37,12 @@ export function createGuowayGateway() {
         throw new Error(`guoway[${account.accountId}] 配置不完整：${account.configError}`);
       }
 
-      const runtime = ctx.channelRuntime;
-      if (!runtime?.channel?.routing || !runtime?.channel?.reply) {
+      // 2026.10.x 起 ctx.channelRuntime 直接是 channel runtime（routing/reply/session 在顶层）；
+      // 旧版宿主在外面包了一层 { channel }，这里统一归一化，两种结构都能跑。
+      const runtime = ctx.channelRuntime?.channel ?? ctx.channelRuntime;
+      if (!runtime?.routing || !runtime?.reply || !runtime?.session) {
         throw new Error(
-          'OpenClaw channel runtime 不可用：请确认 OpenClaw 版本 >= 2026.8.1，且插件通过 api.registerChannel 注册'
+          'OpenClaw channel runtime 不可用：宿主未注入 channelRuntime（需要 OpenClaw >= 2026.8.1，且插件通过 api.registerChannel 注册）'
         );
       }
 

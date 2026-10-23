@@ -34,6 +34,8 @@
 | Node.js | ≥ 22.12（由 OpenClaw 宿主提供） |
 | 果唯云客服 | 管理后台已创建并启用 AI 机器人，拿到 **Bot ID** / **Bot Secret** |
 
+> 兼容 OpenClaw 2026.10.x 的 `ctx.channelRuntime` 顶层结构（`routing` / `reply` / `session` 直接挂在运行时上），同时兼容旧版 `{ channel }` 嵌套结构。
+
 > 本地只跑 `npm test` 时 Node 18+ 即可（使用内置 `node:test` 与 mock 服务，不需要真实客服服务端）。
 
 ## 安装

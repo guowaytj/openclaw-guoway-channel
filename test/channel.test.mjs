@@ -64,49 +64,50 @@ function createFakeRuntime({
   noDeliver = false,
   queuedFinal,
   hang = false,
-  captureDeliver = false
+  captureDeliver = false,
+  nested = false
 } = {}) {
   const calls = { finalized: [], recorded: [], dispatched: [], deliver: null };
 
+  // 2026.10.x 宿主把 channel runtime 直接放在 ctx.channelRuntime，routing/reply/session 在顶层；
+  // nested=true 用于模拟旧版 { channel } 嵌套结构。
   const runtime = {
-    channel: {
-      routing: {
-        resolveAgentRoute: ({ channel, peer }) => ({
-          agentId: 'main',
-          sessionKey: `agent:main:${channel}:direct:${peer.id}`,
-          mainSessionKey: 'agent:main:main'
-        })
+    routing: {
+      resolveAgentRoute: ({ channel, peer }) => ({
+        agentId: 'main',
+        sessionKey: `agent:main:${channel}:direct:${peer.id}`,
+        mainSessionKey: 'agent:main:main'
+      })
+    },
+    session: {
+      resolveStorePath: () => '/tmp/guoway-test-sessions.json',
+      recordInboundSession: async (args) => {
+        calls.recorded.push(args);
+      }
+    },
+    reply: {
+      finalizeInboundContext: (ctx) => {
+        calls.finalized.push(ctx);
+        return { ...ctx };
       },
-      session: {
-        resolveStorePath: () => '/tmp/guoway-test-sessions.json',
-        recordInboundSession: async (args) => {
-          calls.recorded.push(args);
+      dispatchReplyWithBufferedBlockDispatcher: async ({ ctx, dispatcherOptions }) => {
+        calls.dispatched.push(ctx);
+        if (captureDeliver) calls.deliver = dispatcherOptions.deliver;
+        if (hang) return new Promise(() => {});
+        if (!noDeliver) {
+          // 中间块必须被插件丢弃，不能发给访客
+          await dispatcherOptions.deliver({ text: '中间过程块' }, { kind: 'block' });
+          await dispatcherOptions.deliver(
+            { text: reply ?? `Echo: ${ctx.RawBody}` },
+            { kind: 'final' }
+          );
         }
-      },
-      reply: {
-        finalizeInboundContext: (ctx) => {
-          calls.finalized.push(ctx);
-          return { ...ctx };
-        },
-        dispatchReplyWithBufferedBlockDispatcher: async ({ ctx, dispatcherOptions }) => {
-          calls.dispatched.push(ctx);
-          if (captureDeliver) calls.deliver = dispatcherOptions.deliver;
-          if (hang) return new Promise(() => {});
-          if (!noDeliver) {
-            // 中间块必须被插件丢弃，不能发给访客
-            await dispatcherOptions.deliver({ text: '中间过程块' }, { kind: 'block' });
-            await dispatcherOptions.deliver(
-              { text: reply ?? `Echo: ${ctx.RawBody}` },
-              { kind: 'final' }
-            );
-          }
-          return { queuedFinal, counts: noDeliver ? { final: 0 } : { final: 1 } };
-        }
+        return { queuedFinal, counts: noDeliver ? { final: 0 } : { final: 1 } };
       }
     }
   };
 
-  return { runtime, calls };
+  return { runtime: nested ? { channel: runtime } : runtime, calls };
 }
 
 function createUnitInbound({
@@ -379,7 +380,7 @@ test('入站：只发送 final，并用访客 msg_id 作为 client_msg_id', asyn
 
 test('入站：会话存储失败不阻断 Agent 回复', async () => {
   const { inbound, sends, runtime } = createUnitInbound();
-  runtime.channel.session.recordInboundSession = async () => {
+  runtime.session.recordInboundSession = async () => {
     throw new Error('store unavailable');
   };
 
@@ -387,6 +388,17 @@ test('入站：会话存储失败不阻断 Agent 回复', async () => {
   await waitFor(() => sends.length === 1);
 
   assert.equal(sends[0].content, 'Echo: 还能回复吗');
+});
+
+test('入站：兼容旧版宿主 { channel } 嵌套结构', async () => {
+  const { inbound, sends } = createUnitInbound({
+    runtimeOptions: { nested: true, reply: '旧版结构回复' }
+  });
+
+  inbound.handle(makeMessage({ msg_id: 'legacy-runtime-1' }));
+  await waitFor(() => sends.length === 1);
+
+  assert.equal(sends[0].content, '旧版结构回复');
 });
 
 test('入站：重复 msg_id 与非机器人阶段消息被忽略', async () => {
