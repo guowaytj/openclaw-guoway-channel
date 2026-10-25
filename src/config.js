@@ -134,6 +134,8 @@ export function resolveGuowayAccount(cfg, accountId = DEFAULT_ACCOUNT_ID) {
     replyTimeoutMs: pickInteger(raw.replyTimeoutMs, 38000, 5000, 43000),
     maxConcurrency: pickInteger(raw.maxConcurrency, 8, 1, 64),
     logLevel,
+    // 平台消息类型：1=纯文本；若服务端用其他值渲染 markdown，可在 channels.guoway.msgType 覆盖
+    msgType: pickInteger(raw.msgType, 1, 1, 99),
     reconnectMinMs: 1000,
     reconnectMaxMs: 30000
   };

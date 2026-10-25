@@ -158,7 +158,7 @@ export function createInboundHandler({
       await sendMessage({
         sessionId,
         content,
-        msgType: 1,
+        msgType: account.msgType ?? 1,
         clientMsgId,
         timeoutMs,
         deadline: hardDeadline

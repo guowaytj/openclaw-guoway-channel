@@ -88,6 +88,13 @@
             "default": 38000,
             "description": "等待 Agent 回复的超时时间，需小于服务端 45s 窗口"
           },
+          "msgType": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 99,
+            "default": 1,
+            "description": "出站消息类型：1=纯文本；若服务端用其他 msg_type 渲染 markdown，改这里"
+          },
           "maxConcurrency": {
             "type": "integer",
             "minimum": 1,

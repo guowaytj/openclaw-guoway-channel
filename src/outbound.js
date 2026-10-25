@@ -32,7 +32,7 @@ export const guowayOutbound = {
     const result = await api.sendMessage({
       sessionId,
       content: String(text),
-      msgType: 1,
+      msgType: account.msgType ?? 1,
       clientMsgId
     });
 
