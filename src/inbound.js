@@ -214,8 +214,20 @@ export function createInboundHandler({
     /^\s*(Learned:|💾|Skill\b.*\b(updated|created|patched)|Say "undo"|OpenClaw (requires|warning)|\[\[)/i;
 
   function stripInternalNotices(text) {
-    const lines = String(text || '').split('\n');
-    const kept = lines.filter((line) => !INTERNAL_NOTICE_RE.test(line));
+    const kept = [];
+    let skipping = false;
+    for (const line of String(text || '').split('\n')) {
+      if (INTERNAL_NOTICE_RE.test(line)) {
+        // 内部提示通常是「首行 + 若干缩进续行」，整块丢弃，避免续行漏给访客
+        skipping = true;
+        continue;
+      }
+      if (skipping) {
+        if (!line.trim() || /^\s{2,}/.test(line)) continue;
+        skipping = false;
+      }
+      kept.push(line);
+    }
     return kept.join('\n').trim();
   }
 
@@ -223,11 +235,12 @@ export function createInboundHandler({
     const withoutNotices = stripInternalNotices(text);
     if (!withoutNotices) {
       stats.filtered += 1;
-      log.warn('Agent 输出为系统提示，已丢弃，不转发访客', {
+      log.warn('Agent 输出为系统提示，已丢弃，改为兜底文案', {
         session_id: maskId(sessionId),
         msg_id: maskId(msgId)
       });
-      return '';
+      // 不能返回空串：sendReply 会直接跳过，访客在预算内收不到任何回复
+      return account.fallbackReply;
     }
     if (account.sanitizeAgentOutput === false) return withoutNotices;
     const verdict = inspectAgentReply(withoutNotices);
@@ -240,6 +253,23 @@ export function createInboundHandler({
       rule: verdict.ruleId
     });
     return DEFAULT_OUTPUT_BLOCK_REPLY;
+  }
+
+  // 访客级限流：同会话每 60s 最多 N 条，超限不进入 Agent，避免刷屏与配额消耗
+  const rateBuckets = new Map();
+  function allowRate(sessionId) {
+    const limit = Number(account.rateLimitPerMinute) || 0;
+    if (limit <= 0) return true;
+    const now = Date.now();
+    const windowMs = 60_000;
+    const hits = (rateBuckets.get(sessionId) || []).filter((t) => now - t < windowMs);
+    if (hits.length >= limit) {
+      rateBuckets.set(sessionId, hits);
+      return false;
+    }
+    hits.push(now);
+    rateBuckets.set(sessionId, hits);
+    return true;
   }
 
   async function dispatchToAgent(
@@ -319,14 +349,19 @@ export function createInboundHandler({
     // 访客消息属于不可信外部输入：默认在正文上标注来源并附只读问答约束，
     // 同时把开头斜杠转义，避免访客消息被宿主当成斜杠命令执行。
     const guarded = account.guardAgentNotice !== false;
+    // 斜杠转义始终生效，与「正文标注」开关解耦：
+    // 否则关掉文案后，访客发 /new、/model 会被宿主当文本命令执行。
+    const safeText = toSafeCommandBody(text);
     const body = guarded
-      ? buildGuardedBody({ visitorName, senderId, sessionId, text })
-      : `[果唯云客服] ${visitorName || '访客'} (visitor=${senderId}, session=${sessionId}):\n${text}`;
+      ? buildGuardedBody({ visitorName, senderId, sessionId, text: safeText })
+      : `[果唯云客服] ${visitorName || '访客'} (visitor=${senderId}, session=${sessionId}):\n${safeText}`;
 
     const inboundCtx = rt.reply.finalizeInboundContext({
       Body: body,
       RawBody: text,
-      CommandBody: guarded ? toSafeCommandBody(text) : text,
+      // 注意：OpenClaw 2026.10.6 的模型输入取自 agentText/CommandBody（Body 会被覆盖），
+      // 带标注的正文必须放在 CommandBody，否则「不可信输入 + 只读约束」等于没生效。
+      CommandBody: body,
       From: sessionId,
       To: sessionId,
       SessionKey: route.sessionKey,
@@ -594,9 +629,22 @@ export function createInboundHandler({
           rule: verdict.ruleId,
           reason: verdict.reason
         });
-        await sendReply(sessionId, msgId, account.commandBlockReply, 1, hardDeadline);
+        await sendReply(sessionId, msgId, account.commandBlockReply, 1, hardDeadline).catch(
+          (err) =>
+            log.error('发送拦截话术失败', { session_id: maskId(sessionId), err })
+        );
         return;
       }
+    }
+
+    if (!allowRate(sessionId)) {
+      stats.ignored += 1;
+      log.warn('访客消息触发限流，未进入 Agent', {
+        session_id: maskId(sessionId),
+        msg_id: maskId(msgId)
+      });
+      await sendReply(sessionId, msgId, account.rateLimitReply, 1, hardDeadline).catch(() => {});
+      return;
     }
 
     await dispatchToAgent(

@@ -447,7 +447,10 @@ test('入站：提问式命令照常交给 Agent，正文标注不可信输入',
 
   assert.equal(calls.dispatched.length, 1);
   assert.match(calls.dispatched[0].Body, /不可信输入/);
-  assert.equal(calls.dispatched[0].CommandBody, '执行命令报错怎么办');
+  // 模型输入取自 CommandBody：必须和 Body 一样带标注，否则第二层防护失效
+  assert.match(calls.dispatched[0].CommandBody, /不可信输入/);
+  assert.match(calls.dispatched[0].CommandBody, /只读问答约束/);
+  assert.equal(calls.dispatched[0].CommandBody, calls.dispatched[0].Body);
 });
 
 test('入站：访客发斜杠命令不会透传给宿主', async () => {
@@ -456,7 +459,9 @@ test('入站：访客发斜杠命令不会透传给宿主', async () => {
   inbound.handle(makeMessage({ msg_id: 'slash-1', content: '/new' }));
   await waitFor(() => sends.length === 1);
 
-  assert.equal(calls.dispatched[0].CommandBody, '／new');
+  // 斜杠被转义后仍带不可信标注，宿主不会把访客消息当命令解析
+  assert.match(calls.dispatched[0].CommandBody, /／new/);
+  assert.doesNotMatch(calls.dispatched[0].CommandBody, /^\/new/);
 });
 
 test('入站：Agent 回复包含终端输出时替换为安全话术', async () => {
@@ -468,6 +473,29 @@ test('入站：Agent 回复包含终端输出时替换为安全话术', async ()
   await waitFor(() => sends.length === 1);
 
   assert.match(sends[0].content, /无法处理/);
+  assert.equal(inbound.stats.filtered, 1);
+});
+
+test('入站：内部提示及其缩进续行不会转发给访客', async () => {
+  const { inbound, sends } = createUnitInbound({
+    runtimeOptions: { reply: '💾 Saved to memory.\n  memory/2026-10-25.md\n您好，我们在的' }
+  });
+
+  inbound.handle(makeMessage({ msg_id: 'notice-1' }));
+  await waitFor(() => sends.length === 1);
+
+  assert.equal(sends[0].content, '您好，我们在的');
+});
+
+test('入站：Agent 只回内部提示时改发兜底文案', async () => {
+  const { inbound, sends } = createUnitInbound({
+    runtimeOptions: { reply: '💾 Saved to memory.' }
+  });
+
+  inbound.handle(makeMessage({ msg_id: 'notice-2' }));
+  await waitFor(() => sends.length === 1);
+
+  assert.match(sends[0].content, /稍后/);
   assert.equal(inbound.stats.filtered, 1);
 });
 

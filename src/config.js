@@ -145,6 +145,10 @@ export function resolveGuowayAccount(cfg, accountId = DEFAULT_ACCOUNT_ID) {
     logLevel,
     // 平台消息类型：1=纯文本；若服务端用其他值渲染 markdown，可在 channels.guoway.msgType 覆盖
     msgType: pickInteger(raw.msgType, 1, 1, 99),
+    // 同一访客每分钟最多消息数（0=关闭限流）
+    rateLimitPerMinute: pickInteger(raw.rateLimitPerMinute, 20, 0, 600),
+    rateLimitReply:
+      pickString(raw.rateLimitReply, '消息太频繁了，请稍后再试。') || '消息太频繁了，请稍后再试。',
     reconnectMinMs: 1000,
     reconnectMaxMs: 30000
   };

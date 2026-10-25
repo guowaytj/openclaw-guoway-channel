@@ -114,6 +114,17 @@
             "default": 1,
             "description": "出站消息类型：1=纯文本；若服务端用其他 msg_type 渲染 markdown，改这里"
           },
+          "rateLimitPerMinute": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 600,
+            "default": 20,
+            "description": "同一访客每分钟最多消息数，0 表示关闭限流"
+          },
+          "rateLimitReply": {
+            "type": "string",
+            "description": "触发限流时回复访客的文案"
+          },
           "maxConcurrency": {
             "type": "integer",
             "minimum": 1,
