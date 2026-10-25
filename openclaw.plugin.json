@@ -109,8 +109,18 @@
             "type": "integer",
             "minimum": 5000,
             "maximum": 43000,
-            "default": 38000,
+            "default": 40000,
             "description": "等待 Agent 回复的超时时间，需小于服务端 45s 窗口"
+          },
+          "greetingFastReply": {
+            "type": "boolean",
+            "default": true,
+            "description": "纯问候由插件直接回接待语、不调用 Agent，避免 Agent 准备耗时过长时误发兜底文案"
+          },
+          "skipKnowledgeForGreeting": {
+            "type": "boolean",
+            "default": true,
+            "description": "问候仍交给 Agent 时跳过知识库检索（必然未命中且白等最长 3s）"
           },
           "msgType": {
             "type": "integer",

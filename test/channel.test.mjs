@@ -169,7 +169,9 @@ function makeMessage(overrides = {}) {
     serve_status: 0,
     serve_type: 0,
     msg_type: 1,
-    content: '你好',
+    // 默认用「真问题」而不是「你好」：纯问候会走插件秒回分支，不进 Agent，
+    // 需要验证问候行为的用例显式传 content
+    content: '请问你们怎么收费',
     send_time: new Date().toISOString(),
     ...overrides
   };
@@ -534,13 +536,80 @@ test('入站：知识库接口不可用时按不可用处理，不谎称未收�
     runtimeOptions: { source: 'general' }
   });
 
-  inbound.handle(makeMessage({ msg_id: 'kb-3', content: '你好' }));
+  inbound.handle(makeMessage({ msg_id: 'kb-3', content: '你们几点上班' }));
   await waitFor(() => sends.length === 1);
   assert.match(calls.dispatched[0].CommandBody, /\[知识库\] 服务端知识库暂不可用/);
   assert.doesNotMatch(calls.dispatched[0].CommandBody, /服务端知识库未命中/);
   // 出站只能说“AI 生成”，不能断言“知识库未收录”（接口只是坏了，不知道有没有）
   assert.match(sends[0].content, /以上回答由 AI 生成，仅供参考/);
   assert.doesNotMatch(sends[0].content, /知识库暂未收录/);
+});
+
+test('入站：纯问候跳过知识库检索，不白等检索耗尽回复窗口', async () => {
+  const searched = [];
+  const { inbound, sends, calls } = createUnitInbound({
+    // 关闭秒回，验证“问候仍交给模型”时的兜底路径
+    accountPatch: { greetingFastReply: false },
+    searchKnowledge: async (text) => {
+      searched.push(text);
+      return { matched: false, faq: null };
+    }
+  });
+
+  inbound.handle(makeMessage({ msg_id: 'greet-1', content: '你好' }));
+  await waitFor(() => sends.length === 1);
+
+  // 问候必然未命中，不应该占用一次检索；也不能向模型声明“未命中”
+  assert.deepEqual(searched, []);
+  assert.match(calls.dispatched[0].CommandBody, /本条只是问候，无需检索知识库/);
+  assert.doesNotMatch(calls.dispatched[0].CommandBody, /服务端知识库未命中/);
+  // 未记录知识库状态，出站不会给「你好」追加「知识库未收录 / AI 生成」说明
+  assert.doesNotMatch(sends[0].content, /知识库(暂)?未收录/);
+  assert.doesNotMatch(sends[0].content, /以上回答由 AI 生成/);
+});
+
+test('入站：纯问候直接秒回接待语，不调用 Agent', async () => {
+  const searched = [];
+  const { inbound, sends, calls } = createUnitInbound({
+    getTenantInfo: async () => ({
+      tenant_name: '果唯科技',
+      bot: { name: '果唯助手' },
+      robot: { welcome_msg: '您好，欢迎咨询果唯云客服！' }
+    }),
+    searchKnowledge: async (text) => {
+      searched.push(text);
+      return { matched: false, faq: null };
+    }
+  });
+
+  inbound.handle(makeMessage({ msg_id: 'greet-fast', content: '你好' }));
+  await waitFor(() => sends.length === 1);
+
+  // 不进模型：不产生 dispatch，也不占用知识库检索（Agent 准备阶段常耗 7–30s，超时会发兜底）
+  assert.equal(calls.dispatched.length, 0);
+  assert.deepEqual(searched, []);
+  // 用机器人名拼接待语；不复用后台欢迎语（访客建会话时服务端已推送过一次）
+  assert.equal(sends[0].content, '您好，我是果唯助手，请问有什么可以帮您？');
+  assert.equal(inbound.stats.greeting, 1);
+  assert.equal(inbound.stats.replied, 1);
+});
+
+test('入站：没有机器人名时用企业名拼接待语，关闭开关后仍走 Agent', async () => {
+  const { inbound, sends, calls } = createUnitInbound({
+    getTenantInfo: async () => ({ tenant_name: '果唯科技' })
+  });
+
+  inbound.handle(makeMessage({ msg_id: 'greet-bot-name', content: '在吗' }));
+  await waitFor(() => sends.length === 1);
+  assert.equal(sends[0].content, '您好，这里是果唯科技，请问有什么可以帮您？');
+  assert.equal(calls.dispatched.length, 0);
+
+  const off = createUnitInbound({ accountPatch: { greetingFastReply: false } });
+  off.inbound.handle(makeMessage({ msg_id: 'greet-off', content: '你好' }));
+  await waitFor(() => off.sends.length === 1);
+  // 关掉秒回：回到 Agent 路径，正常拿到模型回复
+  assert.equal(off.calls.dispatched.length, 1);
+  assert.equal(off.inbound.stats.greeting, 0);
 });
 
 test('入站：访客发斜杠命令不会透传给宿主', async () => {

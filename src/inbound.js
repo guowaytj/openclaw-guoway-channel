@@ -12,12 +12,14 @@ import { CHANNEL_ID } from './config.js';
 import {
   DEFAULT_OUTPUT_BLOCK_REPLY,
   GROUNDING_RULES,
+  buildGreetingReply,
   buildGuardedBody,
   buildKnowledgeNote,
   extractReplySource,
   finalizeReply,
   inspectAgentReply,
   inspectVisitorText,
+  isGreetingText,
   toSafeCommandBody
 } from './guard.js';
 import { consumeKnowledge, recordKnowledge } from './knowledge-state.js';
@@ -86,6 +88,7 @@ export function createInboundHandler({
     transferred: 0,
     expired: 0,
     degraded: 0,
+    greeting: 0,
     blocked: 0,
     filtered: 0
   };
@@ -145,6 +148,24 @@ export function createInboundHandler({
     } catch (err) {
       log.error('转人工失败', { session_id: maskId(sessionId), reason, err });
       return false;
+    }
+  }
+
+  /**
+   * 企业资料（企业名/机器人名/欢迎语）：按 token 绑定的租户查询并缓存。
+   * 查询失败时返回 null，调用方回退到中性称呼与默认接待语。
+   */
+  async function loadTenant(sessionId, logContext = {}) {
+    if (typeof getTenantInfo !== 'function') return null;
+    try {
+      return await getTenantInfo();
+    } catch (err) {
+      log.warn('获取企业信息失败，回退到中性称呼', {
+        session_id: maskId(sessionId),
+        ...logContext,
+        error: err?.message
+      });
+      return null;
     }
   }
 
@@ -320,6 +341,23 @@ export function createInboundHandler({
       );
     }
 
+    // 纯问候：直接回确定性接待语，不进入模型。
+    // Agent 每轮准备上下文常耗 7–30s（system-prompt 占大头），问候走模型是
+    // 「你好」被误判超时的主要原因；秒回也不占知识库检索与模型配额。
+    // 斜杠转义始终生效，与「正文标注」开关解耦：否则访客发 /new、/model 会被宿主当文本命令执行。
+    const safeText = toSafeCommandBody(text);
+    const greeting = isGreetingText(safeText);
+    if (account.greetingFastReply !== false && greeting) {
+      const greetTenant = await loadTenant(sessionId, { stage: 'greeting' });
+      stats.greeting += 1;
+      await sendReply(sessionId, msgId, buildGreetingReply(greetTenant), 1, hardDeadline);
+      log.info('纯问候直接秒回，未调用 Agent', {
+        session_id: maskId(sessionId),
+        msg_id: maskId(msgId)
+      });
+      return;
+    }
+
     // 45s 窗口从消息到达服务端开始计时，排队等待也消耗预算。
     // 预算耗尽时不再调用 Agent，直接给访客一个确定性答复，避免再无谓占用模型资源。
     const remainingMs = Number.isFinite(deadline)
@@ -374,28 +412,19 @@ export function createInboundHandler({
     const conversationLabel = `${visitorName || '访客'} (${sessionId})`;
     // 企业资料（企业名等）用于自我介绍：按 token 绑定的租户查询并缓存；
     // 查询失败时传 null，正文会回退成中性称呼，绝不使用平台名。
-    let tenant = null;
-    if (typeof getTenantInfo === 'function') {
-      try {
-        tenant = await getTenantInfo();
-      } catch (err) {
-        log.warn('获取企业信息失败，自我介绍使用中性称呼', {
-          session_id: maskId(sessionId),
-          error: err?.message
-        });
-      }
-    }
+    const tenant = await loadTenant(sessionId, { stage: 'dispatch' });
     // 访客消息属于不可信外部输入：默认在正文上标注来源并附只读问答约束，
     // 同时把开头斜杠转义，避免访客消息被宿主当成斜杠命令执行。
     const guarded = account.guardAgentNotice !== false;
-    // 斜杠转义始终生效，与「正文标注」开关解耦：
-    // 否则关掉文案后，访客发 /new、/model 会被宿主当文本命令执行。
-    const safeText = toSafeCommandBody(text);
 
     // 知识库检索：服务端知识库是次优先来源（本地知识库优先）；
     // 同时记录命中情况，由出站侧根据 Agent 声明的来源决定是否追加说明。
-    let knowledge = null;
-    if (typeof searchKnowledge === 'function') {
+    // 纯问候必然未命中，跳过检索可省掉最长 3s 的串行等待；
+    // 此时也不记录知识库状态，出站不会给「你好」追加「知识库未收录」。
+    // （仅关闭 greetingFastReply、问候仍交给模型时才会走到这里）
+    const greetingOnly = greeting && account.skipKnowledgeForGreeting !== false;
+    let knowledge = greetingOnly ? { matched: false, skipped: true } : null;
+    if (typeof searchKnowledge === 'function' && !greetingOnly) {
       try {
         knowledge = await searchKnowledge(safeText);
       } catch (err) {
@@ -406,8 +435,8 @@ export function createInboundHandler({
           error: err?.message
         });
       }
+      recordKnowledge(sessionId, knowledge?.matched !== true, knowledge?.unavailable === true);
     }
-    recordKnowledge(sessionId, knowledge?.matched !== true, knowledge?.unavailable === true);
 
     const tenantLabel = String(tenant?.tenant_name || '').trim() || '在线客服';
     const body = guarded

@@ -77,6 +77,8 @@ function normalizeBaseUrl(raw) {
  *   dmPolicy: string, allowFrom: string[],
  *   autoTransferKeywords: string[], transferOnUnsupported: boolean,
  *   fallbackReply: string, fallbackOnEmpty: boolean, replyTimeoutMs: number,
+ *   greetingFastReply: boolean,
+ *   skipKnowledgeForGreeting: boolean,
  *   maxConcurrency: number, logLevel: string,
  *   blockCommandInput: boolean, commandBlockReply: string,
  *   guardAgentNotice: boolean, sanitizeAgentOutput: boolean,
@@ -135,7 +137,15 @@ export function resolveGuowayAccount(cfg, accountId = DEFAULT_ACCOUNT_ID) {
     transferOnUnsupported: pickBoolean(raw.transferOnUnsupported, true),
     fallbackReply: pickString(raw.fallbackReply, DEFAULT_FALLBACK) || DEFAULT_FALLBACK,
     fallbackOnEmpty: pickBoolean(raw.fallbackOnEmpty, true),
-    replyTimeoutMs: pickInteger(raw.replyTimeoutMs, 38000, 5000, 43000),
+    // 服务端 45s 硬窗口内留出 5s 给超时提示的发送：38s 时 Agent 首轮常压线，
+    // 提前到 40s 可减少「明明能回复却被判超时」
+    replyTimeoutMs: pickInteger(raw.replyTimeoutMs, 40000, 5000, 43000),
+    // 纯问候由插件直接秒回，不调用模型：Agent 每轮准备上下文常耗 7–30s，
+    // 问候走模型是「你好」被误判超时的主要原因
+    greetingFastReply: pickBoolean(raw.greetingFastReply, true),
+    // 纯问候不检索知识库：必然未命中，白等最长 3s 检索会吃掉回复窗口
+    // （仅在关闭 greetingFastReply、问候仍交给模型时生效）
+    skipKnowledgeForGreeting: pickBoolean(raw.skipKnowledgeForGreeting, true),
     // 访客输入护栏：命令类消息不进 Agent，正文标注不可信来源，回复侧过滤执行痕迹
     blockCommandInput: pickBoolean(raw.blockCommandInput, true),
     commandBlockReply:

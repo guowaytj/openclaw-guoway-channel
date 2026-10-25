@@ -260,6 +260,22 @@ export function buildIdentityNote(tenant) {
   );
 }
 
+/** 租户资料缺失时的中性接待语：插件直接发给访客，不经过模型。 */
+export const DEFAULT_GREETING_REPLY = '您好，请问有什么可以帮您？';
+
+/**
+ * 纯问候的确定性接待语：由插件直接发送、不调用模型，所以不受 Agent 准备耗时影响。
+ * 不复用后台「欢迎语」：访客建会话时服务端已经推送过一次，再发就会重复两句一样的话。
+ */
+export function buildGreetingReply(tenant) {
+  const botName = clipFact(tenant?.bot?.name, 100);
+  if (botName) return `您好，我是${botName}，请问有什么可以帮您？`;
+  const tenantName = clipName(tenant?.tenant_name);
+  return tenantName
+    ? `您好，这里是${tenantName}，请问有什么可以帮您？`
+    : DEFAULT_GREETING_REPLY;
+}
+
 /** 未命中知识库时追加的固定说明：由插件确定性追加，不依赖模型是否记得写。 */
 export const KNOWLEDGE_MISS_NOTICE = '该问题知识库暂未收录，以上回答由 AI 生成，仅供参考';
 
@@ -293,6 +309,10 @@ function clipKnowledgeAnswer(value, max = 1200) {
  * knowledge 来自 GET /api/v1/bot/knowledge/search，为 null 时按未命中处理。
  */
 export function buildKnowledgeNote(knowledge) {
+  // 插件已判定为纯问候并跳过检索：不能再说“未命中”，也不要让模型去查工作区文档
+  if (knowledge?.skipped === true) {
+    return '[知识库] 本条只是问候，无需检索知识库或工作区文档，直接用一句话接待访客即可。';
+  }
   const faq = knowledge?.matched === true ? knowledge.faq : null;
   const answer = clipKnowledgeAnswer(faq?.answer);
   const keyword = clipFact(faq?.keyword, 100);
@@ -404,6 +424,58 @@ export function toSafeCommandBody(text) {
   const content = normalizeText(text);
   // 仅处理开头的斜杠命令，正文保持原样
   return content.replace(/^\s*\//, '／');
+}
+
+/** 纯问候词：组合出现（「你好你好」「hi 在吗」）也算问候。 */
+const GREETING_TOKENS = [
+  '你好',
+  '您好',
+  '哈喽',
+  '哈啰',
+  '嗨',
+  'hi',
+  'hello',
+  'hey',
+  '在吗',
+  '在么',
+  '在不在',
+  '有人吗',
+  '有人么',
+  '早上好',
+  '上午好',
+  '中午好',
+  '下午好',
+  '晚上好',
+  '早安',
+  '晚安'
+];
+
+/**
+ * 判断访客消息是否只是打招呼。
+ *
+ * 问候不含实质咨询，检索知识库必然未命中，却要在关键路径上白等一次
+ * `searchKnowledge`（服务端慢时最长 3s）；而客服回复窗口只有 45s，
+ * 这 3s 往往就是超时兜底的临界差。
+ *
+ * 判据从严：去掉标点与常见语气词后，必须完全由问候词拼成且不超过 12 字，
+ * 因此「你好，试用怎么收费」这类带问题的消息不会被误判。
+ */
+export function isGreetingText(text) {
+  const normalized = normalizeText(text)
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
+    .replace(/[呀啊哦啦呢哈]+$/u, '');
+  if (!normalized || normalized.length > 12) return false;
+
+  let rest = normalized;
+  let matched = false;
+  while (rest) {
+    const token = GREETING_TOKENS.find((item) => rest.startsWith(item));
+    if (!token) break;
+    matched = true;
+    rest = rest.slice(token.length);
+  }
+  return matched && rest === '';
 }
 
 /**
