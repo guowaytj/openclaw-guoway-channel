@@ -64,24 +64,28 @@ export class BotApi {
 
   /**
    * 按访客问题检索企业知识库（FAQ）。
-   * 命中返回 { matched: true, match_type, faq }；未命中返回 { matched: false }；
-   * 接口不可用（旧服务端/网络故障）返回 null，调用方按未命中处理并加标记。
+   * 命中返回 { matched: true, match_type, faq }；真未命中返回 { matched: false }；
+   * 接口不可用（旧服务端/网络故障/熔断中）返回 { matched: false, unavailable: true }，
+   * 出站侧会只说「AI 生成」，不谎称“知识库未收录”。
    */
   async searchKnowledge(text, { timeoutMs = 3000 } = {}) {
     const q = String(text ?? '').trim();
-    if (!q) return null;
+    if (!q) return { matched: false, unavailable: true };
     // 服务端未升级时避免每条消息都重试
-    if (this.knowledgeDisabledUntil && Date.now() < this.knowledgeDisabledUntil) return null;
+    if (this.knowledgeDisabledUntil && Date.now() < this.knowledgeDisabledUntil) {
+      return { matched: false, unavailable: true };
+    }
     try {
       const data = await this.request(
         `/api/v1/bot/knowledge/search?q=${encodeURIComponent(q.slice(0, 500))}`,
         { timeoutMs }
       );
-      return data && typeof data === 'object' ? data : null;
+      if (!data || typeof data !== 'object') return { matched: false, unavailable: true };
+      return data;
     } catch (err) {
       this.knowledgeDisabledUntil = Date.now() + 5 * 60 * 1000;
-      this.log?.warn?.('知识库检索不可用，5 分钟内按未命中处理', { error: err?.message });
-      return null;
+      this.log?.warn?.('知识库检索不可用，5 分钟内按不可用处理', { error: err?.message });
+      return { matched: false, unavailable: true };
     }
   }
 

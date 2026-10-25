@@ -525,16 +525,22 @@ test('入站：未命中服务端知识库时提示先查本地知识库', async
   assert.match(body, /\[来源:通用\]/);
 });
 
-test('入站：知识库接口不可用时按未命中处理，不阻塞回复', async () => {
+test('入站：知识库接口不可用时按不可用处理，不谎称未收录', async () => {
   const { inbound, sends, calls } = createUnitInbound({
     searchKnowledge: async () => {
       throw new Error('404');
-    }
+    },
+    // 声明“通用知识”：接口不可用时不能输出“知识库未收录”
+    runtimeOptions: { source: 'general' }
   });
 
   inbound.handle(makeMessage({ msg_id: 'kb-3', content: '你好' }));
   await waitFor(() => sends.length === 1);
-  assert.match(calls.dispatched[0].CommandBody, /\[知识库\] 服务端知识库未命中/);
+  assert.match(calls.dispatched[0].CommandBody, /\[知识库\] 服务端知识库暂不可用/);
+  assert.doesNotMatch(calls.dispatched[0].CommandBody, /服务端知识库未命中/);
+  // 出站只能说“AI 生成”，不能断言“知识库未收录”（接口只是坏了，不知道有没有）
+  assert.match(sends[0].content, /以上回答由 AI 生成，仅供参考/);
+  assert.doesNotMatch(sends[0].content, /知识库暂未收录/);
 });
 
 test('入站：访客发斜杠命令不会透传给宿主', async () => {

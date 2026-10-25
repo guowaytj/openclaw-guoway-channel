@@ -266,19 +266,35 @@ export function createInboundHandler({
   }
 
   // 访客级限流：同会话每 60s 最多 N 条，超限不进入 Agent，避免刷屏与配额消耗
+  // 桶本身也要有上限：长期运行下会话数无限增长会让 Map 占满内存。
+  const RATE_WINDOW_MS = 60_000;
+  const RATE_BUCKET_MAX = 5000;
   const rateBuckets = new Map();
+  function pruneRateBuckets(now) {
+    // 先清已过窗口的会话（之后即便再有消息也是空桶，等价于重建）
+    for (const [key, times] of rateBuckets) {
+      const last = times.length ? times[times.length - 1] : 0;
+      if (!last || now - last >= RATE_WINDOW_MS) rateBuckets.delete(key);
+    }
+    // 仍超限时按插入顺序（最久未活跃）淘汰
+    while (rateBuckets.size > RATE_BUCKET_MAX) {
+      rateBuckets.delete(rateBuckets.keys().next().value);
+    }
+  }
   function allowRate(sessionId) {
     const limit = Number(account.rateLimitPerMinute) || 0;
     if (limit <= 0) return true;
     const now = Date.now();
-    const windowMs = 60_000;
-    const hits = (rateBuckets.get(sessionId) || []).filter((t) => now - t < windowMs);
+    const hits = (rateBuckets.get(sessionId) || []).filter((t) => now - t < RATE_WINDOW_MS);
+    // 重新 set 以刷新插入顺序：活跃会话不应被优先淘汰
+    rateBuckets.delete(sessionId);
     if (hits.length >= limit) {
       rateBuckets.set(sessionId, hits);
       return false;
     }
     hits.push(now);
     rateBuckets.set(sessionId, hits);
+    if (rateBuckets.size > RATE_BUCKET_MAX) pruneRateBuckets(now);
     return true;
   }
 
@@ -383,13 +399,15 @@ export function createInboundHandler({
       try {
         knowledge = await searchKnowledge(safeText);
       } catch (err) {
-        log.warn('知识库检索失败，按未命中处理', {
+        // 检索失败 ≠ 未命中：标记为不可用，出站只说「AI 生成」
+        knowledge = { matched: false, unavailable: true };
+        log.warn('知识库检索失败，按不可用处理', {
           session_id: maskId(sessionId),
           error: err?.message
         });
       }
     }
-    recordKnowledge(sessionId, knowledge?.matched !== true);
+    recordKnowledge(sessionId, knowledge?.matched !== true, knowledge?.unavailable === true);
 
     const tenantLabel = String(tenant?.tenant_name || '').trim() || '在线客服';
     const body = guarded
@@ -542,6 +560,7 @@ export function createInboundHandler({
       return finalizeReply(filtered, {
         serverMatched: knowledgeState.miss !== true,
         requireSource: account.knowledgeRequireSource !== false,
+        unavailable: knowledgeState.unavailable === true,
         source: parsed.source
       });
     };

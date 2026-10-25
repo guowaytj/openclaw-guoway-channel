@@ -9,13 +9,17 @@
 const TTL_MS = 10 * 60 * 1000;
 const MAX_SESSIONS = 1000;
 
-const entries = new Map(); // sessionId -> { miss: boolean, expireAt: number }
+const entries = new Map(); // sessionId -> { miss: boolean, unavailable: boolean, expireAt: number }
 
-/** 记录本次入站消息是否未命中服务端知识库。 */
-export function recordKnowledge(sessionId, miss) {
+/** 记录本次入站消息的服务端知识库结果（未命中 / 接口不可用）。 */
+export function recordKnowledge(sessionId, miss, unavailable) {
   const key = String(sessionId ?? '');
   if (!key) return;
-  entries.set(key, { miss: miss === true, expireAt: Date.now() + TTL_MS });
+  entries.set(key, {
+    miss: miss === true,
+    unavailable: unavailable === true,
+    expireAt: Date.now() + TTL_MS
+  });
   if (entries.size <= MAX_SESSIONS) return;
   const now = Date.now();
   for (const [id, entry] of entries) {
@@ -28,7 +32,7 @@ export function recordKnowledge(sessionId, miss) {
 
 /**
  * 读取并消费状态；没有入站记录（主动消息、cron）时返回 null。
- * @returns {{ miss: boolean } | null}
+ * @returns {{ miss: boolean, unavailable: boolean } | null}
  */
 export function consumeKnowledge(sessionId) {
   const key = String(sessionId ?? '');
@@ -36,7 +40,8 @@ export function consumeKnowledge(sessionId) {
   const entry = entries.get(key);
   if (!entry) return null;
   entries.delete(key);
-  return entry.expireAt > Date.now() ? { miss: entry.miss } : null;
+  if (entry.expireAt <= Date.now()) return null;
+  return { miss: entry.miss, unavailable: entry.unavailable === true };
 }
 
 /** 仅供测试：清空状态。 */
