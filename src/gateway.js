@@ -178,6 +178,13 @@ export function createGuowayGateway() {
           return { stop };
         }
         ctx.abortSignal.addEventListener('abort', () => void stop(), { once: true });
+        // 2026.10.x 起，宿主把 startAccount 的“返回”当作账号生命周期的结束：
+        // 立刻 return 会被判定为 “channel exited without an error”，进而进入
+        // 自动重启循环，WebSocket 每轮都被拆掉，消息永远发不出去。
+        // 因此这里挂起到 abort（宿主停止/重启账号时触发）再返回。
+        await new Promise((resolve) => {
+          ctx.abortSignal.addEventListener('abort', resolve, { once: true });
+        });
       }
 
       return { stop };
