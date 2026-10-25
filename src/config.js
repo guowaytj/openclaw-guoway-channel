@@ -15,6 +15,7 @@ import {
   pickList,
   pickString
 } from './util.js';
+import { DEFAULT_COMMAND_BLOCK_REPLY } from './guard.js';
 
 export const CHANNEL_ID = 'guoway';
 export const DEFAULT_ACCOUNT_ID = 'default';
@@ -77,6 +78,8 @@ function normalizeBaseUrl(raw) {
  *   autoTransferKeywords: string[], transferOnUnsupported: boolean,
  *   fallbackReply: string, fallbackOnEmpty: boolean, replyTimeoutMs: number,
  *   maxConcurrency: number, logLevel: string,
+ *   blockCommandInput: boolean, commandBlockReply: string,
+ *   guardAgentNotice: boolean, sanitizeAgentOutput: boolean,
  *   reconnectMinMs: number, reconnectMaxMs: number
  * }}
  */
@@ -132,6 +135,12 @@ export function resolveGuowayAccount(cfg, accountId = DEFAULT_ACCOUNT_ID) {
     fallbackReply: pickString(raw.fallbackReply, DEFAULT_FALLBACK) || DEFAULT_FALLBACK,
     fallbackOnEmpty: pickBoolean(raw.fallbackOnEmpty, true),
     replyTimeoutMs: pickInteger(raw.replyTimeoutMs, 38000, 5000, 43000),
+    // 访客输入护栏：命令类消息不进 Agent，正文标注不可信来源，回复侧过滤执行痕迹
+    blockCommandInput: pickBoolean(raw.blockCommandInput, true),
+    commandBlockReply:
+      pickString(raw.commandBlockReply, DEFAULT_COMMAND_BLOCK_REPLY) || DEFAULT_COMMAND_BLOCK_REPLY,
+    guardAgentNotice: pickBoolean(raw.guardAgentNotice, true),
+    sanitizeAgentOutput: pickBoolean(raw.sanitizeAgentOutput, true),
     maxConcurrency: pickInteger(raw.maxConcurrency, 8, 1, 64),
     logLevel,
     // 平台消息类型：1=纯文本；若服务端用其他值渲染 markdown，可在 channels.guoway.msgType 覆盖

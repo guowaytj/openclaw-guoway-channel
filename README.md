@@ -162,6 +162,10 @@ export GUOWAY_BOT_SECRET=secret_xxx
 | `fallbackOnEmpty` | boolean | `true` | Agent 返回空回复时是否发兜底 |
 | `replyTimeoutMs` | integer | `38000` | 等待 Agent 的超时，范围 5000–43000 |
 | `maxConcurrency` | integer | `8` | 不同会话之间的最大并发 |
+| `blockCommandInput` | boolean | `true` | 访客消息命中命令/提示注入特征时直接回安全话术，不进入 Agent |
+| `commandBlockReply` | string | 内置文案 | 命令/注入被拦截时回复访客的话术 |
+| `guardAgentNotice` | boolean | `true` | 交 Agent 的正文标注「不可信外部输入 + 只读问答」，并转义开头斜杠命令 |
+| `sanitizeAgentOutput` | boolean | `true` | Agent 回复含终端输出/私钥等执行痕迹时替换为安全话术 |
 | `logLevel` | string | `info` | `debug` / `info` / `warn` / `error` |
 
 ## 使用
@@ -188,6 +192,22 @@ export GUOWAY_BOT_SECRET=secret_xxx
 - **白名单**：`dmPolicy=allowlist` 时，`allowFrom` 可填 `visitor_id` 或 `session_id`（不区分大小写）。
 - **会话映射**：一个访客会话对应 OpenClaw 的一个 direct peer，会话键由 `visitor session_id` 决定；同一访客重新开会话会得到新的上下文。
 
+## 访客输入安全
+
+访客消息属于不可信外部输入：**只允许用来回答咨询问题，不允许变成对宿主电脑/服务器的命令。** 插件侧有三道防线（默认全部开启）：
+
+1. **入站拦截**：命中命令结构（`rm -rf`、`sudo`、`curl | bash`、`$(...)`、注册表/账号操作）、敏感路径（`/etc/passwd`、`~/.ssh`、`System32`）、远程控制（“操作这台电脑”、反弹 shell）、凭据套取、提示注入（“忽略之前的指令”“system prompt”）时，直接回复安全话术，**消息不进入 Agent**，也不计入对话上下文。
+2. **上下文声明**：放行的消息会包在「不可信输入」标记里，附「只读问答约束」；开头的 `/` 会被转义为全角 `／`，避免被宿主当作斜杠命令执行。
+3. **回复兜底**：Agent 回复里出现 `ls -l` 列表、`uid=0(root)`、root shell 提示符、`BEGIN ... PRIVATE KEY`、环境变量转储等“命令确实跑过”的痕迹时，替换为安全话术。
+
+命中记录在日志 `访客消息命中命令/注入拦截` 与 `Agent 回复包含执行痕迹` 中，渠道状态里的 `blocked`/`filtered` 计数可用于监控。
+
+注意边界：
+
+- 插件不能剥夺宿主 Agent 自带的工具能力。**最终防线在宿主侧**：生产环境请给 Agent 关闭 `exec`/`shell`/文件写入类工具，或只挂只读、本业务相关的工具；Agent 进程也不要用高权限账号运行。
+- 「命令报错怎么办」「`npm install` 失败是什么原因」这类提问会正常交给 Agent 回答（提问豁免），只有要求“现在就执行/操作设备”的消息才拦截。
+- 需要完全关闭时设置 `blockCommandInput: false`（不推荐）；`guardAgentNotice` / `sanitizeAgentOutput` 可单独关闭。
+
 ## 本地测试
 
 ```bash
@@ -199,7 +219,7 @@ npm test
 - 配置解析：单/多账号合并、URL 校验（含大写 scheme）、超时钳制、`defaultAccount` 回退、删除 default/`accounts.default` 不影响其他账号、禁用状态下放、密钥不外泄
 - 工具函数：目标规范化、长文本分块、ID 脱敏
 - 插件入口：`api.registerChannel` 注册、`tool-discovery` 模式跳过
-- 入站：只发 `final`、`msg_id` 去重、阶段过滤、关键词转人工、非文本提示、超时兜底、按剩余预算计时、排队超窗直接兜底、悬挂 dispatch 释放队列且同会话降级、迟到 final 丢弃、全局悬挂上限、`dispose` 后静默、`queuedFinal`、409 静默、白名单
+- 入站：只发 `final`、`msg_id` 去重、阶段过滤、关键词转人工、非文本提示、超时兜底、按剩余预算计时、排队超窗直接兜底、悬挂 dispatch 释放队列且同会话降级、迟到 final 丢弃、全局悬挂上限、`dispose` 后静默、`queuedFinal`、409 静默、白名单、命令/注入拦截（不进 Agent）、提问豁免、斜杠命令转义、回复痕迹替换、拦截开关
 - 端到端：Gateway 建立 WS → 收访客消息 → Agent final → HTTP 回复；授权吊销后保持 blocked 并自动重连；`stop` 后不再回复；重复 `stop` 幂等
 - 客户端：`stop` 后可重新 `start`；退避等待可被 `stop` 立即唤醒；反复被抢占后熔断上报 `blocked`；分块 `client_msg_id` 唯一性；运行时 HTTP 客户端缓存清理
 - 出站：`sendText` 主动发消息返回 conversation target
@@ -215,6 +235,7 @@ openclaw-guoway-channel/
 │   ├── channel.js          ChannelPlugin 定义（meta/config/security/status/gateway/outbound）
 │   ├── gateway.js          账号生命周期：连接、状态、停止
 │   ├── inbound.js          入站过滤、排队、分发、兜底、转人工
+│   ├── guard.js            访客输入护栏：命令/注入拦截、上下文声明、回复痕迹过滤
 │   ├── outbound.js         出站 sendText
 │   ├── im-client.js        Bot WebSocket 客户端（认证、重连、通知）
 │   ├── bot-api.js          Bot HTTP 客户端（token、发消息、转人工、历史、ping）
@@ -226,6 +247,7 @@ openclaw-guoway-channel/
 │   └── uuid.js             UUID v7
 ├── test/
 │   ├── mock-bot.mjs        HTTP + WebSocket mock
+│   ├── guard.test.mjs      护栏规则单测
 │   └── channel.test.mjs    单元 + 端到端测试
 ├── openclaw.plugin.json    插件清单与配置 schema
 └── package.json

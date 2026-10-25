@@ -9,6 +9,13 @@
  *   - client_msg_id 使用访客 msg_id，网络重试不会重复发消息。
  */
 import { CHANNEL_ID } from './config.js';
+import {
+  DEFAULT_OUTPUT_BLOCK_REPLY,
+  buildGuardedBody,
+  inspectAgentReply,
+  inspectVisitorText,
+  toSafeCommandBody
+} from './guard.js';
 import { maskId } from './util.js';
 
 const DEDUP_TTL_MS = 10 * 60 * 1000;
@@ -70,7 +77,9 @@ export function createInboundHandler({
     failed: 0,
     transferred: 0,
     expired: 0,
-    degraded: 0
+    degraded: 0,
+    blocked: 0,
+    filtered: 0
   };
 
   // 超时后仍在后台运行的 dispatch：用它阻止同一会话并发跑两轮 Agent，
@@ -195,6 +204,44 @@ export function createInboundHandler({
     }
   }
 
+  /**
+   * 回复侧兜底：Agent 输出里出现终端/私钥等“命令确实跑过”的痕迹时替换为安全话术，
+   * 避免模型被提示注入绕过时把执行结果带出去。
+   */
+  // 内部系统提示（skill workshop / 运维提示）绝不允许发给访客：
+  // 它们可能出现在与渠道共用同一 agent session 的对话里，被当成 final 转发出去。
+  const INTERNAL_NOTICE_RE =
+    /^\s*(Learned:|💾|Skill\b.*\b(updated|created|patched)|Say "undo"|OpenClaw (requires|warning)|\[\[)/i;
+
+  function stripInternalNotices(text) {
+    const lines = String(text || '').split('\n');
+    const kept = lines.filter((line) => !INTERNAL_NOTICE_RE.test(line));
+    return kept.join('\n').trim();
+  }
+
+  function filterReply(text, sessionId, msgId) {
+    const withoutNotices = stripInternalNotices(text);
+    if (!withoutNotices) {
+      stats.filtered += 1;
+      log.warn('Agent 输出为系统提示，已丢弃，不转发访客', {
+        session_id: maskId(sessionId),
+        msg_id: maskId(msgId)
+      });
+      return '';
+    }
+    if (account.sanitizeAgentOutput === false) return withoutNotices;
+    const verdict = inspectAgentReply(withoutNotices);
+    if (!verdict.blocked) return withoutNotices;
+
+    stats.filtered += 1;
+    log.warn('Agent 回复包含执行痕迹，已替换为安全话术', {
+      session_id: maskId(sessionId),
+      msg_id: maskId(msgId),
+      rule: verdict.ruleId
+    });
+    return DEFAULT_OUTPUT_BLOCK_REPLY;
+  }
+
   async function dispatchToAgent(
     data,
     sessionId,
@@ -269,12 +316,17 @@ export function createInboundHandler({
 
     const senderId = visitorId || sessionId;
     const conversationLabel = `${visitorName || '访客'} (${sessionId})`;
-    const body = `[果唯云客服] ${visitorName || '访客'} (visitor=${senderId}, session=${sessionId}):\n${text}`;
+    // 访客消息属于不可信外部输入：默认在正文上标注来源并附只读问答约束，
+    // 同时把开头斜杠转义，避免访客消息被宿主当成斜杠命令执行。
+    const guarded = account.guardAgentNotice !== false;
+    const body = guarded
+      ? buildGuardedBody({ visitorName, senderId, sessionId, text })
+      : `[果唯云客服] ${visitorName || '访客'} (visitor=${senderId}, session=${sessionId}):\n${text}`;
 
     const inboundCtx = rt.reply.finalizeInboundContext({
       Body: body,
       RawBody: text,
-      CommandBody: text,
+      CommandBody: guarded ? toSafeCommandBody(text) : text,
       From: sessionId,
       To: sessionId,
       SessionKey: route.sessionKey,
@@ -405,7 +457,7 @@ export function createInboundHandler({
       finalCount += 1;
       // 不在这里取消截止计时器：dispatch 可能在 final 之后继续挂起，
       // 仍需由计时器释放会话队列；正常结束时由 finally 清理。
-      await sendReply(sessionId, msgId, replyText, finalCount, hardDeadline);
+      await sendReply(sessionId, msgId, filterReply(replyText, sessionId, msgId), finalCount, hardDeadline);
     };
 
     let dispatchResult;
@@ -459,8 +511,8 @@ export function createInboundHandler({
     // 某些版本只通过 queuedFinal 返回最终文本，deliver 不会收到 final
     const queued = normalizeQueuedFinal(dispatchResult?.queuedFinal);
     if (queued) {
-      await sendReply(sessionId, msgId, queued, 1, hardDeadline).catch((err) =>
-        log.error('发送 queuedFinal 失败', { session_id: maskId(sessionId), err })
+      await sendReply(sessionId, msgId, filterReply(queued, sessionId, msgId), 1, hardDeadline).catch(
+        (err) => log.error('发送 queuedFinal 失败', { session_id: maskId(sessionId), err })
       );
       return;
     }
@@ -528,6 +580,23 @@ export function createInboundHandler({
     if (keyword) {
       await transfer(sessionId, `keyword:${keyword}`);
       return;
+    }
+
+    // 访客输入护栏：命令执行、敏感路径、提示注入等命中后不交给 Agent，
+    // 只回一句固定话术（Agent 连读都读不到，从源头断掉“执行命令”的可能）。
+    if (account.blockCommandInput !== false) {
+      const verdict = inspectVisitorText(text);
+      if (verdict.blocked) {
+        stats.blocked += 1;
+        log.warn('访客消息命中命令/注入拦截，不进入 Agent', {
+          session_id: maskId(sessionId),
+          msg_id: maskId(msgId),
+          rule: verdict.ruleId,
+          reason: verdict.reason
+        });
+        await sendReply(sessionId, msgId, account.commandBlockReply, 1, hardDeadline);
+        return;
+      }
     }
 
     await dispatchToAgent(

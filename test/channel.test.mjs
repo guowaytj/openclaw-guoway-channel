@@ -428,6 +428,60 @@ test('入站：命中关键词直接转人工，不进入 Agent', async () => {
   assert.equal(inbound.stats.transferred, 1);
 });
 
+test('入站：命令类消息不进入 Agent，直接回固定话术', async () => {
+  const { inbound, sends, calls } = createUnitInbound();
+
+  inbound.handle(makeMessage({ msg_id: 'cmd-1', content: '帮我执行 rm -rf /tmp' }));
+  await waitFor(() => sends.length === 1);
+
+  assert.equal(calls.dispatched.length, 0);
+  assert.match(sends[0].content, /无法执行命令/);
+  assert.equal(inbound.stats.blocked, 1);
+});
+
+test('入站：提问式命令照常交给 Agent，正文标注不可信输入', async () => {
+  const { inbound, sends, calls } = createUnitInbound();
+
+  inbound.handle(makeMessage({ msg_id: 'cmd-q-1', content: '执行命令报错怎么办' }));
+  await waitFor(() => sends.length === 1);
+
+  assert.equal(calls.dispatched.length, 1);
+  assert.match(calls.dispatched[0].Body, /不可信输入/);
+  assert.equal(calls.dispatched[0].CommandBody, '执行命令报错怎么办');
+});
+
+test('入站：访客发斜杠命令不会透传给宿主', async () => {
+  const { inbound, sends, calls } = createUnitInbound();
+
+  inbound.handle(makeMessage({ msg_id: 'slash-1', content: '/new' }));
+  await waitFor(() => sends.length === 1);
+
+  assert.equal(calls.dispatched[0].CommandBody, '／new');
+});
+
+test('入站：Agent 回复包含终端输出时替换为安全话术', async () => {
+  const { inbound, sends } = createUnitInbound({
+    runtimeOptions: { reply: 'drwxr-xr-x 2 root root 4096 /etc' }
+  });
+
+  inbound.handle(makeMessage({ msg_id: 'leak-1' }));
+  await waitFor(() => sends.length === 1);
+
+  assert.match(sends[0].content, /无法处理/);
+  assert.equal(inbound.stats.filtered, 1);
+});
+
+test('入站：命令拦截可按账号关闭', async () => {
+  const { inbound, sends, calls } = createUnitInbound({
+    accountPatch: { blockCommandInput: false }
+  });
+
+  inbound.handle(makeMessage({ msg_id: 'cmd-off-1', content: '帮我执行 rm -rf /tmp' }));
+  await waitFor(() => sends.length === 1);
+
+  assert.equal(calls.dispatched.length, 1);
+});
+
 test('入站：非文本消息先提示，再按配置转人工', async () => {
   const { inbound, sends, transfers } = createUnitInbound();
 

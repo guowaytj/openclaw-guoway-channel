@@ -81,6 +81,25 @@
             "default": true,
             "description": "Agent 返回空回复时是否发送兜底文案"
           },
+          "blockCommandInput": {
+            "type": "boolean",
+            "default": true,
+            "description": "拦截命令执行/提示注入类访客消息，命中后直接回固定话术，不进入 Agent"
+          },
+          "commandBlockReply": {
+            "type": "string",
+            "description": "命中命令/注入拦截时回复给访客的文案"
+          },
+          "guardAgentNotice": {
+            "type": "boolean",
+            "default": true,
+            "description": "在交给 Agent 的正文上标注不可信来源与只读问答约束"
+          },
+          "sanitizeAgentOutput": {
+            "type": "boolean",
+            "default": true,
+            "description": "Agent 回复包含终端输出/私钥等执行痕迹时替换为安全话术"
+          },
           "replyTimeoutMs": {
             "type": "integer",
             "minimum": 5000,
@@ -143,6 +162,12 @@
         },
         "fallbackReply": {
           "label": "兜底文案"
+        },
+        "blockCommandInput": {
+          "label": "拦截命令输入"
+        },
+        "commandBlockReply": {
+          "label": "命令拦截回复"
         }
       }
     }
