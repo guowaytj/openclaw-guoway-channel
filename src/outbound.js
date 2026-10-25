@@ -4,6 +4,8 @@
  * deliveryMode=direct 表示 `to` 就是平台会话 ID（果唯云 session_id）。
  */
 import { CHANNEL_ID, defaultGuowayAccountId, resolveGuowayAccount } from './config.js';
+import { extractReplySource, finalizeReply } from './guard.js';
+import { consumeKnowledge } from './knowledge-state.js';
 import { getBotApi } from './runtime-registry.js';
 import { normalizeTarget } from './util.js';
 import { uuidv7 } from './uuid.js';
@@ -29,9 +31,18 @@ export const guowayOutbound = {
 
     const api = getBotApi(account);
     const clientMsgId = `oc-${uuidv7()}`;
+    // 不同宿主版本可能把 Agent 回复也走到这里：有入站记录时按来源标注；
+    // 主动消息（cron/工具）没有入站记录，只剥离可能残留的来源标记。
+    const knowledgeState = consumeKnowledge(sessionId);
+    const content = knowledgeState
+      ? finalizeReply(text, {
+          serverMatched: knowledgeState.miss !== true,
+          requireSource: account.knowledgeRequireSource !== false
+        })
+      : extractReplySource(text).text;
     const result = await api.sendMessage({
       sessionId,
-      content: String(text),
+      content,
       msgType: account.msgType ?? 1,
       clientMsgId
     });

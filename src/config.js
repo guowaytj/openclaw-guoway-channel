@@ -80,6 +80,7 @@ function normalizeBaseUrl(raw) {
  *   maxConcurrency: number, logLevel: string,
  *   blockCommandInput: boolean, commandBlockReply: string,
  *   guardAgentNotice: boolean, sanitizeAgentOutput: boolean,
+ *   knowledgeRequireSource: boolean,
  *   reconnectMinMs: number, reconnectMaxMs: number
  * }}
  */
@@ -141,6 +142,9 @@ export function resolveGuowayAccount(cfg, accountId = DEFAULT_ACCOUNT_ID) {
       pickString(raw.commandBlockReply, DEFAULT_COMMAND_BLOCK_REPLY) || DEFAULT_COMMAND_BLOCK_REPLY,
     guardAgentNotice: pickBoolean(raw.guardAgentNotice, true),
     sanitizeAgentOutput: pickBoolean(raw.sanitizeAgentOutput, true),
+    // 严格模式：Agent 未声明回答来源时，一律追加「AI 生成」说明（严谨优先）；
+    // 宿主 Agent 无法遵守来源标记协议时可关闭，改为按服务端命中情况判定。
+    knowledgeRequireSource: pickBoolean(raw.knowledgeRequireSource, true),
     maxConcurrency: pickInteger(raw.maxConcurrency, 8, 1, 64),
     logLevel,
     // 平台消息类型：1=纯文本；若服务端用其他值渲染 markdown，可在 channels.guoway.msgType 覆盖

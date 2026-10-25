@@ -100,6 +100,11 @@
             "default": true,
             "description": "Agent 回复包含终端输出/私钥等执行痕迹时替换为安全话术"
           },
+          "knowledgeRequireSource": {
+            "type": "boolean",
+            "default": true,
+            "description": "严格模式：Agent 未声明 [来源:本地|服务端|通用] 时一律追加 AI 生成说明；宿主 Agent 无法遵守标记协议时可关闭"
+          },
           "replyTimeoutMs": {
             "type": "integer",
             "minimum": 5000,

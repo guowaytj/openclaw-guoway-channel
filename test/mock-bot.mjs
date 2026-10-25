@@ -2,6 +2,8 @@
  * 本地 Mock 果唯云 Bot 服务（HTTP + WebSocket），只实现插件用到的协议：
  *   - POST /api/v1/bot/token
  *   - GET  /api/v1/bot/ping
+ *   - GET  /api/v1/bot/tenant（企业资料，供自我介绍）
+ *   - GET  /api/v1/bot/knowledge/search（企业知识库检索）
  *   - POST /api/v1/bot/messages（支持 client_msg_id 幂等）
  *   - POST /api/v1/bot/sessions/:id/transfer
  *   - GET  /api/v1/bot/sessions/:id/messages
@@ -36,9 +38,22 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-export async function startMockBot({ botId = 'bot-mock', botSecret = 'secret-mock' } = {}) {
+export async function startMockBot({
+  botId = 'bot-mock',
+  botSecret = 'secret-mock',
+  tenant = {
+    tenant_id: 'tenant-mock',
+    tenant_name: '示例科技',
+    bot: { bot_id: 'bot-mock', name: '小唯', description: '', avatar: '' },
+    robot: { enabled: true, welcome_msg: '欢迎咨询', work_time: '周一至周五 9:00-18:00' }
+  },
+  // 知识库：默认 q 含“退款”命中，其余未命中；也可传函数自定义
+  knowledge = null
+} = {}) {
   const state = {
     tokenRequests: 0,
+    tenantRequests: 0,
+    knowledgeRequests: 0,
     sends: [],
     transfers: [],
     connections: 0,
@@ -105,6 +120,27 @@ export async function startMockBot({ botId = 'bot-mock', botSecret = 'secret-moc
             server_time: new Date().toISOString()
           }
         });
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/bot/tenant') {
+        state.tenantRequests += 1;
+        return sendJson(res, 200, { code: 0, data: tenant });
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/v1/bot/knowledge/search') {
+        state.knowledgeRequests += 1;
+        const q = String(url.searchParams.get('q') || '');
+        const data =
+          typeof knowledge === 'function'
+            ? knowledge(q)
+            : knowledge ?? {
+                matched: q.includes('退款'),
+                match_type: q.includes('退款') ? 2 : 0,
+                faq: q.includes('退款')
+                  ? { id: 1, keyword: '退款', answer: '退款将在 1-3 个工作日原路退回。', format: 'text' }
+                  : null
+              };
+        return sendJson(res, 200, { code: 0, data });
       }
 
       if (req.method === 'POST' && url.pathname === '/api/v1/bot/messages') {

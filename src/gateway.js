@@ -68,6 +68,10 @@ export function createGuowayGateway() {
         queue,
         sendMessage: (params) => client.api.sendMessage(params),
         transferToHuman: (sessionId) => client.api.transferToHuman(sessionId),
+        // 企业资料用于自我介绍；client 在下方创建，闭包在收到消息时求值
+        getTenantInfo: () => client?.api?.ensureTenant?.() ?? null,
+        // 知识库检索：命中时交给 Agent 优先作答，未命中由出站侧追加 AI 生成说明
+        searchKnowledge: (text) => client?.api?.searchKnowledge?.(text) ?? null,
         log
       });
 
@@ -89,6 +93,8 @@ export function createGuowayGateway() {
             lastError: null
           });
           log.info('Bot 已连接', { ws_url: account.wsUrl });
+          // 预热企业资料：首条消息的自我介绍需要，失败不阻塞连接
+          client.api.ensureTenant().catch(() => {});
         },
         onDisconnect: () => {
           if (stopped) return;

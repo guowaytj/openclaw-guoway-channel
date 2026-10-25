@@ -11,11 +11,16 @@
 import { CHANNEL_ID } from './config.js';
 import {
   DEFAULT_OUTPUT_BLOCK_REPLY,
+  GROUNDING_RULES,
   buildGuardedBody,
+  buildKnowledgeNote,
+  extractReplySource,
+  finalizeReply,
   inspectAgentReply,
   inspectVisitorText,
   toSafeCommandBody
 } from './guard.js';
+import { consumeKnowledge, recordKnowledge } from './knowledge-state.js';
 import { maskId } from './util.js';
 
 const DEDUP_TTL_MS = 10 * 60 * 1000;
@@ -56,6 +61,7 @@ function matchTransferKeyword(text, keywords) {
  *   queue: import('./queue.js').KeyedQueue,
  *   sendMessage: (params: object) => Promise<any>,
  *   transferToHuman: (sessionId: string) => Promise<any>,
+ *   getTenantInfo?: () => Promise<object|null>,
  *   log: object
  * }} options
  */
@@ -66,6 +72,8 @@ export function createInboundHandler({
   queue,
   sendMessage,
   transferToHuman,
+  getTenantInfo,
+  searchKnowledge,
   log
 }) {
   const seen = new Map();
@@ -232,7 +240,9 @@ export function createInboundHandler({
   }
 
   function filterReply(text, sessionId, msgId) {
-    const withoutNotices = stripInternalNotices(text);
+    // 来源标记已在 finalizeOutbound 里剥离；这里再兜一层，
+    // 避免「[来源:本地] + 内部提示」把标记行当成正文残留发出去。
+    const withoutNotices = stripInternalNotices(extractReplySource(text).text);
     if (!withoutNotices) {
       stats.filtered += 1;
       log.warn('Agent 输出为系统提示，已丢弃，改为兜底文案', {
@@ -346,15 +356,45 @@ export function createInboundHandler({
 
     const senderId = visitorId || sessionId;
     const conversationLabel = `${visitorName || '访客'} (${sessionId})`;
+    // 企业资料（企业名等）用于自我介绍：按 token 绑定的租户查询并缓存；
+    // 查询失败时传 null，正文会回退成中性称呼，绝不使用平台名。
+    let tenant = null;
+    if (typeof getTenantInfo === 'function') {
+      try {
+        tenant = await getTenantInfo();
+      } catch (err) {
+        log.warn('获取企业信息失败，自我介绍使用中性称呼', {
+          session_id: maskId(sessionId),
+          error: err?.message
+        });
+      }
+    }
     // 访客消息属于不可信外部输入：默认在正文上标注来源并附只读问答约束，
     // 同时把开头斜杠转义，避免访客消息被宿主当成斜杠命令执行。
     const guarded = account.guardAgentNotice !== false;
     // 斜杠转义始终生效，与「正文标注」开关解耦：
     // 否则关掉文案后，访客发 /new、/model 会被宿主当文本命令执行。
     const safeText = toSafeCommandBody(text);
+
+    // 知识库检索：服务端知识库是次优先来源（本地知识库优先）；
+    // 同时记录命中情况，由出站侧根据 Agent 声明的来源决定是否追加说明。
+    let knowledge = null;
+    if (typeof searchKnowledge === 'function') {
+      try {
+        knowledge = await searchKnowledge(safeText);
+      } catch (err) {
+        log.warn('知识库检索失败，按未命中处理', {
+          session_id: maskId(sessionId),
+          error: err?.message
+        });
+      }
+    }
+    recordKnowledge(sessionId, knowledge?.matched !== true);
+
+    const tenantLabel = String(tenant?.tenant_name || '').trim() || '在线客服';
     const body = guarded
-      ? buildGuardedBody({ visitorName, senderId, sessionId, text: safeText })
-      : `[果唯云客服] ${visitorName || '访客'} (visitor=${senderId}, session=${sessionId}):\n${safeText}`;
+      ? buildGuardedBody({ visitorName, senderId, sessionId, text: safeText, tenant, knowledge })
+      : `[${tenantLabel}] ${visitorName || '访客'} (visitor=${senderId}, session=${sessionId}):\n${GROUNDING_RULES}\n${buildKnowledgeNote(knowledge)}\n${safeText}`;
 
     const inboundCtx = rt.reply.finalizeInboundContext({
       Body: body,
@@ -480,6 +520,32 @@ export function createInboundHandler({
       return;
     }
 
+    // 出站定稿：剥除来源标记，并按「本地 > 服务端 > 通用」的声明决定是否加说明。
+    // 知识库状态只在首次出站时消费，多分块/多段回复不会重复追加。
+    let knowledgeState;
+    let knowledgeStateLoaded = false;
+    const finalizeOutbound = (text) => {
+      // 先解析并剥离来源标记，再做内部提示/执行痕迹过滤：
+      // 否则只剩标记行的回复会被当成有效内容发出去。
+      const parsed = extractReplySource(text);
+      const filtered = filterReply(parsed.text, sessionId, msgId);
+      // 兜底文案不是模型回答，不做知识库标注
+      if (filtered === account.fallbackReply || filtered === DEFAULT_OUTPUT_BLOCK_REPLY) {
+        return filtered;
+      }
+      if (!knowledgeStateLoaded) {
+        knowledgeState = consumeKnowledge(sessionId);
+        knowledgeStateLoaded = true;
+      }
+      // 主动消息（无入站记录）不标注
+      if (!knowledgeState) return filtered;
+      return finalizeReply(filtered, {
+        serverMatched: knowledgeState.miss !== true,
+        requireSource: account.knowledgeRequireSource !== false,
+        source: parsed.source
+      });
+    };
+
     const deliver = async (payload, info) => {
       if (disposed || stopped || timedOut) return;
       if (!payload || payload.isReasoning === true) return;
@@ -492,7 +558,7 @@ export function createInboundHandler({
       finalCount += 1;
       // 不在这里取消截止计时器：dispatch 可能在 final 之后继续挂起，
       // 仍需由计时器释放会话队列；正常结束时由 finally 清理。
-      await sendReply(sessionId, msgId, filterReply(replyText, sessionId, msgId), finalCount, hardDeadline);
+      await sendReply(sessionId, msgId, finalizeOutbound(replyText), finalCount, hardDeadline);
     };
 
     let dispatchResult;
@@ -546,7 +612,7 @@ export function createInboundHandler({
     // 某些版本只通过 queuedFinal 返回最终文本，deliver 不会收到 final
     const queued = normalizeQueuedFinal(dispatchResult?.queuedFinal);
     if (queued) {
-      await sendReply(sessionId, msgId, filterReply(queued, sessionId, msgId), 1, hardDeadline).catch(
+      await sendReply(sessionId, msgId, finalizeOutbound(queued), 1, hardDeadline).catch(
         (err) => log.error('发送 queuedFinal 失败', { session_id: maskId(sessionId), err })
       );
       return;

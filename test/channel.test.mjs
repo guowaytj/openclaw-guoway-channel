@@ -18,6 +18,7 @@ import {
   unregisterRuntimeClient
 } from '../src/runtime-registry.js';
 import { chunkText, maskId, normalizeTarget } from '../src/util.js';
+import { recordKnowledge } from '../src/knowledge-state.js';
 import { startMockBot } from './mock-bot.mjs';
 
 // 避免开发者本机环境变量干扰配置断言
@@ -65,7 +66,9 @@ function createFakeRuntime({
   queuedFinal,
   hang = false,
   captureDeliver = false,
-  nested = false
+  nested = false,
+  // 回答来源标记：默认模拟“遵守 [回答依据] 协议的 Agent”
+  source = '本地'
 } = {}) {
   const calls = { finalized: [], recorded: [], dispatched: [], deliver: null };
 
@@ -97,12 +100,17 @@ function createFakeRuntime({
         if (!noDeliver) {
           // 中间块必须被插件丢弃，不能发给访客
           await dispatcherOptions.deliver({ text: '中间过程块' }, { kind: 'block' });
+          const finalText = reply ?? `Echo: ${ctx.RawBody}`;
           await dispatcherOptions.deliver(
-            { text: reply ?? `Echo: ${ctx.RawBody}` },
+            { text: source ? `[来源:${source}]\n${finalText}` : finalText },
             { kind: 'final' }
           );
         }
-        return { queuedFinal, counts: noDeliver ? { final: 0 } : { final: 1 } };
+        const queued =
+          typeof queuedFinal === 'string' && source
+            ? `[来源:${source}]\n${queuedFinal}`
+            : queuedFinal;
+        return { queuedFinal: queued, counts: noDeliver ? { final: 0 } : { final: 1 } };
       }
     }
   };
@@ -114,7 +122,9 @@ function createUnitInbound({
   accountPatch = {},
   runtimeOptions = {},
   sendMessage,
-  transferToHuman
+  transferToHuman,
+  getTenantInfo,
+  searchKnowledge
 } = {}) {
   const cfg = makeCfg('http://127.0.0.1:1', accountPatch);
   const account = { ...resolveGuowayAccount(cfg, 'default'), ...accountPatch };
@@ -140,6 +150,8 @@ function createUnitInbound({
         transfers.push(sessionId);
         return {};
       }),
+    getTenantInfo,
+    searchKnowledge,
     log: silentLog
   });
 
@@ -453,6 +465,78 @@ test('入站：提问式命令照常交给 Agent，正文标注不可信输入',
   assert.equal(calls.dispatched[0].CommandBody, calls.dispatched[0].Body);
 });
 
+test('入站：企业资料注入自我介绍，缺失时回退中性称呼', async () => {
+  const tenant = {
+    tenant_id: 'tenant-1',
+    tenant_name: '示例科技',
+    bot: { name: '小唯' },
+    robot: { welcome_msg: '欢迎咨询', work_time: '周一至周五 9:00-18:00' }
+  };
+  const { inbound, sends, calls } = createUnitInbound({ getTenantInfo: async () => tenant });
+
+  inbound.handle(makeMessage({ msg_id: 'tenant-1', content: '你是谁' }));
+  await waitFor(() => sends.length === 1);
+
+  const body = calls.dispatched[0].CommandBody;
+  assert.match(body, /^\[示例科技\]/);
+  assert.match(body, /\[客服身份\] 你是「示例科技」的在线客服助手/);
+  assert.match(body, /禁止提及平台、模型或供应商名称/);
+  assert.doesNotMatch(body, /果唯云客服/);
+
+  // 服务端未升级/查询失败：回退中性称呼，不能退回平台名
+  const fallback = createUnitInbound({ getTenantInfo: async () => null });
+  fallback.inbound.handle(makeMessage({ msg_id: 'tenant-2', content: '你是谁' }));
+  await waitFor(() => fallback.sends.length === 1);
+  assert.match(fallback.calls.dispatched[0].CommandBody, /^\[在线客服\]/);
+  assert.doesNotMatch(fallback.calls.dispatched[0].CommandBody, /果唯云/);
+});
+
+test('入站：命中知识库时注入标准答案并要求优先使用', async () => {
+  const knowledge = {
+    matched: true,
+    match_type: 2,
+    faq: { id: 1, keyword: '退款', answer: '退款将在 1-3 个工作日原路退回。', format: 'text' }
+  };
+  const { inbound, sends, calls } = createUnitInbound({ searchKnowledge: async () => knowledge });
+
+  inbound.handle(makeMessage({ msg_id: 'kb-1', content: '退款多久到账' }));
+  await waitFor(() => sends.length === 1);
+
+  const body = calls.dispatched[0].CommandBody;
+  assert.match(body, /\[回答依据\] 按以下顺序核对知识/);
+  assert.match(body, /1）本地知识库\/工作区文档\/已有记忆（最优先）/);
+  assert.match(body, /\[知识库\] 服务端知识库命中标准答案（关键词：退款）（次优先：本地知识库没有答案时才使用）/);
+  assert.match(body, /退款将在 1-3 个工作日原路退回。/);
+  assert.match(body, /本地知识库有答案时以本地为准/);
+  assert.match(body, /\[来源:本地\] 或 \[来源:服务端\] 或 \[来源:通用\]/);
+});
+
+test('入站：未命中服务端知识库时提示先查本地知识库', async () => {
+  const { inbound, sends, calls } = createUnitInbound({
+    searchKnowledge: async () => ({ matched: false, faq: null })
+  });
+
+  inbound.handle(makeMessage({ msg_id: 'kb-2', content: '你们支持私有化部署吗' }));
+  await waitFor(() => sends.length === 1);
+
+  const body = calls.dispatched[0].CommandBody;
+  assert.match(body, /\[知识库\] 服务端知识库未命中/);
+  assert.match(body, /请先检索本地知识库/);
+  assert.match(body, /\[来源:通用\]/);
+});
+
+test('入站：知识库接口不可用时按未命中处理，不阻塞回复', async () => {
+  const { inbound, sends, calls } = createUnitInbound({
+    searchKnowledge: async () => {
+      throw new Error('404');
+    }
+  });
+
+  inbound.handle(makeMessage({ msg_id: 'kb-3', content: '你好' }));
+  await waitFor(() => sends.length === 1);
+  assert.match(calls.dispatched[0].CommandBody, /\[知识库\] 服务端知识库未命中/);
+});
+
 test('入站：访客发斜杠命令不会透传给宿主', async () => {
   const { inbound, sends, calls } = createUnitInbound();
 
@@ -560,7 +644,7 @@ test('入站：排队耗尽回复预算时直接兜底，不再调用 Agent', as
 
 test('入站：deliver 没有 final 时使用 queuedFinal', async () => {
   const { inbound, sends } = createUnitInbound({
-    runtimeOptions: { noDeliver: true, queuedFinal: { text: '来自队列的回复' } }
+    runtimeOptions: { noDeliver: true, queuedFinal: '来自队列的回复' }
   });
 
   inbound.handle(makeMessage({ msg_id: 'queued-1' }));
@@ -676,7 +760,7 @@ test('端到端：Gateway 连接 mock Bot，收访客消息并由 Agent 回复',
   t.after(() => bot.close());
 
   const cfg = makeCfg(bot.baseUrl);
-  const { runtime } = createFakeRuntime({ reply: '您好，果唯云客服为您服务。' });
+  const { runtime, calls } = createFakeRuntime({ reply: '您好，果唯云客服为您服务。' });
   const status = {};
 
   const handle = await guowayPlugin.gateway.startAccount({
@@ -697,6 +781,13 @@ test('端到端：Gateway 连接 mock Bot，收访客消息并由 Agent 回复',
   assert.equal(bot.state.sends[0].content, '您好，果唯云客服为您服务。');
   assert.equal(bot.state.sends[0].client_msg_id, 'e2e-1');
   assert.equal(bot.state.sends[0].session_id, 'sess-1');
+  // 企业资料随连接预热并用于自我介绍
+  assert.ok(bot.state.tenantRequests >= 1);
+  // 每条消息都会检索知识库，未命中时要求 Agent 标注 AI 生成
+  assert.ok(bot.state.knowledgeRequests >= 1);
+  assert.match(calls.dispatched[0].CommandBody, /^\[示例科技\]/);
+  assert.match(calls.dispatched[0].CommandBody, /\[客服身份\] 你是「示例科技」的在线客服助手/);
+  assert.match(calls.dispatched[0].CommandBody, /\[知识库\] 服务端知识库未命中/);
 
   // 重复推送不重复回复
   bot.pushMessage(makeMessage({ msg_id: 'e2e-1', content: '你们支持私有化部署吗' }));
@@ -902,6 +993,67 @@ test('出站：sendText 主动发消息并返回 conversation target', async (t)
   assert.equal(result.meta.chunks, 1);
   assert.equal(bot.state.sends[0].content, '主动通知');
   assert.match(bot.state.sends[0].client_msg_id, /^oc-/);
+
+  // Agent 未声明来源（严格模式）：追加「AI 生成」说明，且状态只消费一次
+  recordKnowledge('sess-kb', true);
+  await guowayPlugin.outbound.sendText({ cfg, to: 'guoway:sess-kb', text: '这是模型回答。' });
+  assert.match(
+    bot.state.sends[1].content,
+    /^这是模型回答。\n\n（以上回答由 AI 生成，仅供参考）$/
+  );
+  await guowayPlugin.outbound.sendText({ cfg, to: 'guoway:sess-kb', text: '第二条消息' });
+  assert.equal(bot.state.sends[2].content, '第二条消息');
+});
+
+test('出站：Agent 声明来源后剥离标记，不追加说明', async (t) => {
+  const bot = await startMockBot();
+  t.after(() => bot.close());
+  const cfg = makeCfg(bot.baseUrl);
+
+  // 声明用了服务端知识库：标记剥离，不加任何说明
+  recordKnowledge('sess-src', false);
+  await guowayPlugin.outbound.sendText({
+    cfg,
+    to: 'guoway:sess-src',
+    text: '[来源:服务端]\n退款将在 1-3 个工作日原路退回。'
+  });
+  assert.equal(bot.state.sends[0].content, '退款将在 1-3 个工作日原路退回。');
+
+  // 声明用了本地知识库（含全角冒号/方括号）：同样不加说明
+  recordKnowledge('sess-local', true);
+  await guowayPlugin.outbound.sendText({
+    cfg,
+    to: 'guoway:sess-local',
+    text: '【来源：本地】\n支持私有化部署。'
+  });
+  assert.equal(bot.state.sends[1].content, '支持私有化部署。');
+});
+
+test('出站：声明通用来源时追加“知识库未收录”说明', async (t) => {
+  const bot = await startMockBot();
+  t.after(() => bot.close());
+  const cfg = makeCfg(bot.baseUrl);
+
+  recordKnowledge('sess-general', true);
+  await guowayPlugin.outbound.sendText({
+    cfg,
+    to: 'guoway:sess-general',
+    text: '[来源:通用]\n可以这样理解……'
+  });
+  assert.match(
+    bot.state.sends[0].content,
+    /^可以这样理解……\n\n（该问题知识库暂未收录，以上回答由 AI 生成，仅供参考）$/
+  );
+});
+
+test('出站：关闭严格模式后，服务端命中时未声明来源不追加说明', async (t) => {
+  const bot = await startMockBot();
+  t.after(() => bot.close());
+  const cfg = makeCfg(bot.baseUrl, { knowledgeRequireSource: false });
+
+  recordKnowledge('sess-loose', false);
+  await guowayPlugin.outbound.sendText({ cfg, to: 'guoway:sess-loose', text: '标准答案改写。' });
+  assert.equal(bot.state.sends[0].content, '标准答案改写。');
 });
 
 test('分块：64 字符 client_msg_id 不会因截断产生重复', async (t) => {

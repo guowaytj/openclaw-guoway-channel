@@ -24,6 +24,9 @@ export class BotApi {
     this.timeoutMs = timeoutMs;
     this.chunkLimit = chunkLimit;
     this.token = '';
+    this.tenant = null;
+    this.tenantFetchedAt = 0;
+    this.knowledgeDisabledUntil = 0;
   }
 
   async fetchToken({ timeoutMs = this.timeoutMs } = {}) {
@@ -37,6 +40,49 @@ export class BotApi {
     this.token = data.token;
     this.log?.info?.('已获取 Bot token', { bot_id: maskId(this.botId) });
     return this.token;
+  }
+
+  /**
+   * 获取 Bot 所属企业资料（企业名、机器人名、欢迎语、工作时间），供自我介绍使用。
+   * 按 TTL 缓存；失败时返回 null，调用方用中性称呼兜底，且不会每条消息都重试。
+   */
+  async ensureTenant({ ttlMs = 10 * 60 * 1000, timeoutMs = 5000 } = {}) {
+    // 失败时 tenant 为 null，但 tenantFetchedAt 已写入：同样在 TTL 内不再重试
+    if (this.tenantFetchedAt && Date.now() - this.tenantFetchedAt < ttlMs) return this.tenant;
+    try {
+      const data = await this.request('/api/v1/bot/tenant', { timeoutMs });
+      this.tenant = data && typeof data === 'object' ? data : null;
+    } catch (err) {
+      // 服务端未升级或临时故障时不能阻塞访客消息
+      this.tenant = null;
+      this.log?.warn?.('获取企业信息失败，自我介绍使用中性称呼', { error: err?.message });
+    } finally {
+      this.tenantFetchedAt = Date.now();
+    }
+    return this.tenant;
+  }
+
+  /**
+   * 按访客问题检索企业知识库（FAQ）。
+   * 命中返回 { matched: true, match_type, faq }；未命中返回 { matched: false }；
+   * 接口不可用（旧服务端/网络故障）返回 null，调用方按未命中处理并加标记。
+   */
+  async searchKnowledge(text, { timeoutMs = 3000 } = {}) {
+    const q = String(text ?? '').trim();
+    if (!q) return null;
+    // 服务端未升级时避免每条消息都重试
+    if (this.knowledgeDisabledUntil && Date.now() < this.knowledgeDisabledUntil) return null;
+    try {
+      const data = await this.request(
+        `/api/v1/bot/knowledge/search?q=${encodeURIComponent(q.slice(0, 500))}`,
+        { timeoutMs }
+      );
+      return data && typeof data === 'object' ? data : null;
+    } catch (err) {
+      this.knowledgeDisabledUntil = Date.now() + 5 * 60 * 1000;
+      this.log?.warn?.('知识库检索不可用，5 分钟内按未命中处理', { error: err?.message });
+      return null;
+    }
   }
 
   async request(path, { method = 'GET', body, auth = true, timeoutMs = this.timeoutMs } = {}) {
