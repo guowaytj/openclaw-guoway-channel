@@ -183,6 +183,7 @@ export GUOWAY_BOT_SECRET=secret_xxx
    ```
 
    插件实现了 `probeAccount`，宿主执行探测时会调用 `GET /api/v1/bot/ping` 验证凭证与在线状态。
+   账号状态里每分钟刷新一次 `metrics`（`received/replied/expired/lateReply/failed` 等计数 + `queue_active/queue_pending/stale_dispatches` 水位），`openclaw channels status --json` 可直接采集；停止账号时再落一次最终快照。快照只含计数，不含会话或消息内容。
 4. Agent 主动发消息时，`message` 工具的 `target` 传访客会话 ID（也兼容 `guoway:<sessionId>`、`session:<sessionId>`）。
 
 ## 行为与限制

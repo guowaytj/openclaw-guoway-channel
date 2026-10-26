@@ -83,6 +83,7 @@ export function createInboundHandler({
   log
 }) {
   const seen = new Map();
+  const startedAt = Date.now();
   const stats = {
     received: 0,
     ignored: 0,
@@ -115,6 +116,21 @@ export function createInboundHandler({
     for (const release of [...activeReleases]) release(new Error('inbound disposed'));
     activeReleases.clear();
     queue.clear(new Error('inbound disposed'));
+  }
+
+  /**
+   * 指标快照：给账号状态（`channels status --json`）与日志采集用。
+   * 只含计数与队列水位，不含会话/消息内容。
+   */
+  function snapshot() {
+    return {
+      ...stats,
+      queue_active: queue.active,
+      queue_pending: Array.isArray(queue.pending) ? queue.pending.length : 0,
+      stale_dispatches: staleDispatches.size,
+      latest_sessions: latestMsgBySession.size,
+      started_at: startedAt
+    };
   }
 
   function isDuplicate(msgId) {
@@ -905,5 +921,5 @@ export function createInboundHandler({
       });
   }
 
-  return { handle, stats, queue, dispose };
+  return { handle, stats, snapshot, queue, dispose };
 }

@@ -182,6 +182,20 @@ function makeMessage(overrides = {}) {
 
 // ------------------------------------------------------------------ 配置 / 工具
 
+test('指标：snapshot() 输出计数与队列水位，不含访客数据', () => {
+  const { inbound } = createUnitInbound();
+  const snap = inbound.snapshot();
+  assert.equal(snap.received, 0);
+  assert.equal(snap.replied, 0);
+  assert.equal(snap.queue_active, 0);
+  assert.equal(snap.queue_pending, 0);
+  assert.equal(snap.stale_dispatches, 0);
+  assert.equal(snap.latest_sessions, 0);
+  assert.equal(typeof snap.started_at, 'number');
+  // 快照只含计数：不能把 sessionId / 消息正文带进状态接口
+  assert.equal(JSON.stringify(snap).includes('sess-'), false);
+});
+
 test('配置：单账号、多账号合并、默认值与校验', () => {
   const cfg = {
     channels: {

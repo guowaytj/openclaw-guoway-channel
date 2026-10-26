@@ -17,6 +17,9 @@ function now() {
   return Date.now();
 }
 
+// 指标快照写入账号状态的间隔：一分钟一次，既不丢可观测性，也不会把状态写刷爆
+const METRICS_INTERVAL_MS = 60000;
+
 export function createGuowayGateway() {
   return {
     startAccount: async (ctx) => {
@@ -124,6 +127,14 @@ export function createGuowayGateway() {
 
       registerRuntimeClient(account.accountId, client);
 
+      // 指标快照：每分钟把 inbound 计数写进账号状态，
+      // `openclaw channels status --json` / 宿主状态接口可直接采集
+      const metricsTimer = setInterval(() => {
+        if (stopped) return;
+        patchStatus({ metrics: inbound.snapshot() });
+      }, METRICS_INTERVAL_MS);
+      metricsTimer.unref?.();
+
       patchStatus({
         accountId: account.accountId,
         running: true,
@@ -162,6 +173,9 @@ export function createGuowayGateway() {
         if (stopped) return;
         stopped = true;
         log.info('正在停止 Bot 客户端');
+        // 先落一次最终快照，再静默入站（停止后的计数不会再变化）
+        clearInterval(metricsTimer);
+        patchStatus({ metrics: inbound.snapshot() });
         // 先静默入站：丢弃排队任务，并阻止在飞轮次继续回复访客
         inbound.dispose();
         unregisterRuntimeClient(account.accountId, client);
