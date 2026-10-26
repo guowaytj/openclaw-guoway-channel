@@ -67,6 +67,8 @@ function createFakeRuntime({
   hang = false,
   captureDeliver = false,
   nested = false,
+  // 模拟 Agent 慢于预算：先超时，final 延后这么久才到达
+  deliverDelayMs = 0,
   // 回答来源标记：默认模拟“遵守 [回答依据] 协议的 Agent”
   source = '本地'
 } = {}) {
@@ -101,6 +103,7 @@ function createFakeRuntime({
           // 中间块必须被插件丢弃，不能发给访客
           await dispatcherOptions.deliver({ text: '中间过程块' }, { kind: 'block' });
           const finalText = reply ?? `Echo: ${ctx.RawBody}`;
+          if (deliverDelayMs > 0) await new Promise((r) => setTimeout(r, deliverDelayMs));
           await dispatcherOptions.deliver(
             { text: source ? `[来源:${source}]\n${finalText}` : finalText },
             { kind: 'final' }
@@ -187,6 +190,7 @@ test('配置：单账号、多账号合并、默认值与校验', () => {
         botId: 'bot-1',
         botSecret: 'secret-1',
         replyTimeoutMs: 999999,
+        lateReplyGraceMs: 60000,
         autoTransferKeywords: '转人工, 人工',
         accounts: {
           sales: {
@@ -204,6 +208,8 @@ test('配置：单账号、多账号合并、默认值与校验', () => {
   assert.equal(main.baseUrl, 'https://kf.example.com');
   assert.equal(main.wsUrl, 'wss://kf.example.com/ws');
   assert.equal(main.replyTimeoutMs, 55000);
+  // 预算 + 宽限不得超过 59s：55000 的预算只剩 4s 宽限
+  assert.equal(main.lateReplyGraceMs, 4000);
   assert.deepEqual(main.autoTransferKeywords, ['转人工', '人工']);
   assert.equal(main.configured, true);
 
@@ -775,7 +781,7 @@ test('入站：超时计时器使用剩余预算，不重置完整窗口', async
 
 test('入站：超时后迟到的 final 不再发送', async () => {
   const { inbound, sends, calls } = createUnitInbound({
-    accountPatch: { replyTimeoutMs: 80, fallbackReply: '超时兜底' },
+    accountPatch: { replyTimeoutMs: 80, lateReplyGraceMs: 0, fallbackReply: '超时兜底' },
     runtimeOptions: { hang: true, captureDeliver: true }
   });
 
@@ -784,10 +790,43 @@ test('入站：超时后迟到的 final 不再发送', async () => {
   assert.equal(sends[0].content, '超时兜底');
   assert.ok(calls.deliver);
 
-  // 超时后 dispatch 可能仍会 deliver final，必须被丢弃
+  // 宽限关闭时，超时后 dispatch 的 final 必须被丢弃
   await calls.deliver({ text: '迟到的最终回复' }, { kind: 'final' });
   await sleep(120);
   assert.equal(sends.length, 1);
+});
+
+test('入站：宽限期内迟到的 final 补发，并加「补充：」前缀', async () => {
+  const { inbound, sends } = createUnitInbound({
+    accountPatch: { replyTimeoutMs: 60, lateReplyGraceMs: 1500, fallbackReply: '超时兜底' },
+    runtimeOptions: { deliverDelayMs: 200 }
+  });
+
+  inbound.handle(makeMessage({ msg_id: 'late-final-2', content: '发票怎么开' }));
+  await waitFor(() => sends.length === 2);
+  assert.equal(sends[0].content, '超时兜底');
+  assert.match(sends[1].content, /^补充：/);
+  assert.match(sends[1].content, /发票怎么开/);
+  // 兜底与补发不能共用 client_msg_id：服务端按它做幂等，重复会被直接吞掉
+  assert.notEqual(sends[0].clientMsgId, sends[1].clientMsgId);
+  assert.match(sends[1].clientMsgId, /-late$/);
+});
+
+test('入站：迟到答案遇到新消息则不再补发', async () => {
+  const { inbound, sends } = createUnitInbound({
+    accountPatch: { replyTimeoutMs: 60, lateReplyGraceMs: 1500, fallbackReply: '超时兜底' },
+    runtimeOptions: { deliverDelayMs: 200 }
+  });
+
+  inbound.handle(makeMessage({ msg_id: 'late-final-3', content: '发票怎么开' }));
+  // 旧答案还没回来，访客已经追问了下一句
+  await sleep(90);
+  inbound.handle(makeMessage({ msg_id: 'late-final-4', content: '你们的地址在哪' }));
+  await sleep(400);
+
+  // 第一条的迟到答案不能插到第二条后面；第二条自己的答案可以正常发
+  const stale = sends.filter((item) => String(item.content).includes('发票怎么开'));
+  assert.equal(stale.length, 0);
 });
 
 test('入站：悬挂轮次达到上限后跨会话也降级', async () => {

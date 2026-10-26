@@ -112,6 +112,13 @@
             "default": 50000,
             "description": "等待 Agent 回复的超时时间，需小于服务端 60s 窗口"
           },
+          "lateReplyGraceMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 60000,
+            "default": 0,
+            "description": "Agent 超时后再给多久补发迟到答案（毫秒），补发会加「补充：」前缀；0（默认）表示超时即弃"
+          },
           "greetingFastReply": {
             "type": "boolean",
             "default": true,

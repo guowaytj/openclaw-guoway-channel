@@ -77,6 +77,7 @@ function normalizeBaseUrl(raw) {
  *   dmPolicy: string, allowFrom: string[],
  *   autoTransferKeywords: string[], transferOnUnsupported: boolean,
  *   fallbackReply: string, fallbackOnEmpty: boolean, replyTimeoutMs: number,
+ *   lateReplyGraceMs: number,
  *   greetingFastReply: boolean,
  *   skipKnowledgeForGreeting: boolean,
  *   maxConcurrency: number, logLevel: string,
@@ -120,6 +121,17 @@ export function resolveGuowayAccount(cfg, accountId = DEFAULT_ACCOUNT_ID) {
       ? [...DEFAULT_KEYWORDS]
       : pickList(keywordsRaw, []);
 
+  // 服务端 60s 硬窗口内留出 10s 给超时提示的发送：50s 时 Agent 首轮常压线，
+  // 留足余量可减少「明明能回复却被判超时」
+  const replyTimeoutMs = pickInteger(raw.replyTimeoutMs, 50000, 5000, 55000);
+  // 超时后再给 Agent 一段宽限期：迟到答案仍补发（带「补充：」前缀）。
+  // 默认 0 = 超时即弃（与访客看到的兜底文案保持一致）；上限同时受限与服务端窗口，
+  // 预算 + 宽限不得超过 59s，否则插件补发会晚于服务端回退，变成第三条消息
+  const lateReplyGraceMs = Math.min(
+    pickInteger(raw.lateReplyGraceMs, 0, 0, 60000),
+    Math.max(0, 59000 - replyTimeoutMs)
+  );
+
   return {
     accountId: normalizedId,
     name: pickString(raw.name, 'Guoway IM') || 'Guoway IM',
@@ -139,7 +151,10 @@ export function resolveGuowayAccount(cfg, accountId = DEFAULT_ACCOUNT_ID) {
     fallbackOnEmpty: pickBoolean(raw.fallbackOnEmpty, true),
     // 服务端 60s 硬窗口内留出 10s 给超时提示的发送：50s 时 Agent 首轮常压线，
     // 留足余量可减少「明明能回复却被判超时」
-    replyTimeoutMs: pickInteger(raw.replyTimeoutMs, 50000, 5000, 55000),
+    replyTimeoutMs,
+    // 超时后再给 Agent 一段宽限期：迟到答案仍补发（带「补充：」前缀）。
+    // 默认 0 = 超时即弃（与访客看到的兜底文案保持一致）；想救回 50–70s 的答案再设正数
+    lateReplyGraceMs,
     // 纯问候由插件直接秒回，不调用模型：Agent 每轮准备上下文常耗 7–30s，
     // 问候走模型是「你好」被误判超时的主要原因
     greetingFastReply: pickBoolean(raw.greetingFastReply, true),

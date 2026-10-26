@@ -31,10 +31,14 @@ const UNSUPPORTED_MESSAGE_HINT = '已收到您的文件/图片，正在为您转
 // 服务端 60s 硬窗口对发送阶段同样有效：超过后内置兜底已回复，
 // 插件再发就会形成“双重答案”，因此发送前必须再检查一次。
 const HARD_REPLY_WINDOW_MS = 60000;
+// latestMsgBySession 只保留最近若干个会话，避免长跑进程按会话数无界增长
+const MAX_LATEST_SESSIONS = 500;
 const WINDOW_SAFETY_MS = 500;
 const SEND_TIMEOUT_MS = 15000;
 // 剩余窗口不足 1s 时不再尝试发送，否则 HTTP 超时会直接越过硬窗口
 const MIN_REMAINING_SEND_MS = 1000;
+// 迟到补发前缀：兜底已先回一句，补上的答案必须让访客知道这是后补的
+const LATE_REPLY_PREFIX = '补充：';
 
 function toTimestamp(value) {
   const ts = Date.parse(String(value ?? ''));
@@ -90,13 +94,16 @@ export function createInboundHandler({
     degraded: 0,
     greeting: 0,
     blocked: 0,
-    filtered: 0
+    filtered: 0,
+    lateReply: 0
   };
 
   // 超时后仍在后台运行的 dispatch：用它阻止同一会话并发跑两轮 Agent，
   // 并把全局悬挂轮次限制在可预期范围内（每会话最多一个）。
   const staleDispatches = new Map();
   const maxStaleDispatches = Math.max(4, Number(account.maxConcurrency || 8) * 2);
+  // 每个会话最新的一条待回复消息：迟到补发前比一下，避免把旧答案插到新对话里
+  const latestMsgBySession = new Map();
   // 进行中的轮次可被 dispose 立即结束，避免停止账号后任务仍占住队列
   const activeReleases = new Set();
   let disposed = false;
@@ -169,7 +176,7 @@ export function createInboundHandler({
     }
   }
 
-  async function sendReply(sessionId, msgId, text, index, hardDeadline) {
+  async function sendReply(sessionId, msgId, text, index, hardDeadline, idSuffix = '') {
     const content = String(text || '').trim();
     if (!content || disposed) return false;
 
@@ -189,7 +196,9 @@ export function createInboundHandler({
       return false;
     }
 
-    const clientMsgId = index <= 1 ? msgId : `${msgId}-f${index}`;
+    // 迟到补发必须换幂等键：服务端按 client_msg_id 去重，沿用 msg_id 会被当成重试直接吞掉
+    const idBase = idSuffix ? `${msgId}${idSuffix}` : msgId;
+    const clientMsgId = index <= 1 ? idBase : `${idBase}-f${index}`;
     // HTTP 超时不能超出剩余窗口，避免发送阶段把总耗时拖过 60s
     const timeoutMs = Math.min(SEND_TIMEOUT_MS, remainingMs);
     try {
@@ -466,8 +475,13 @@ export function createInboundHandler({
     });
 
     // 先启动窗口计时器：即使会话存储或 Agent 卡住，也要在预算内结束本轮并释放队列。
+    const graceMs = Math.max(0, Number(account.lateReplyGraceMs) || 0);
+    const allowLateReply = graceMs > 0;
     let finalCount = 0;
     let timedOut = false;
+    let lateSent = false;
+    // 兜底发送的 Promise：迟到补发必须先等它落地，否则「补充：」可能抢在「抱歉」前面
+    let fallbackDone = Promise.resolve();
     let stopped = false;
     let timer = null;
     let rejectDeadline;
@@ -505,13 +519,21 @@ export function createInboundHandler({
         });
         // 兜底发送完成后再释放队列，保证同会话回复顺序；
         // 发送失败也必须释放，不能把队列卡死。
-        sendReply(sessionId, msgId, account.fallbackReply, 1, hardDeadline).then(
-          () => release(new Error('Agent 回复超时')),
-          (err) => {
-            log.error('发送超时兜底失败', { session_id: maskId(sessionId), err });
-            release(new Error('Agent 回复超时'));
-          }
-        );
+        fallbackDone = sendReply(
+          sessionId,
+          msgId,
+          account.fallbackReply,
+          1,
+          hardDeadline
+        )
+          .then(
+            () => release(new Error('Agent 回复超时')),
+            (err) => {
+              log.error('发送超时兜底失败', { session_id: maskId(sessionId), err });
+              release(new Error('Agent 回复超时'));
+            }
+          )
+          .catch(() => {});
       } else {
         log.warn('Agent 已回复但未结束，提前释放会话队列', {
           session_id: maskId(sessionId),
@@ -595,7 +617,7 @@ export function createInboundHandler({
     };
 
     const deliver = async (payload, info) => {
-      if (disposed || stopped || timedOut) return;
+      if (disposed || stopped) return;
       if (!payload || payload.isReasoning === true) return;
       // tool / block 都是中间产物，只发最终回复，避免访客收到多段碎片
       if (info?.kind && info.kind !== 'final') return;
@@ -603,10 +625,68 @@ export function createInboundHandler({
       const replyText = typeof payload.text === 'string' ? payload.text.trim() : '';
       if (!replyText) return;
 
+      const text = finalizeOutbound(replyText);
+      // 超时后到达的答案：宽限期内且访客没再追问时才补发，
+      // 并加「补充：」前缀，避免看起来像答非所问。
+      if (timedOut) {
+        // 已经发过部分答案的，不再补发：访客已经看到一条，再补会变成碎片
+        if (!allowLateReply || finalCount > 0) {
+          if (!allowLateReply && finalCount === 0) {
+            // 超时即弃：访客已收到兜底文案，这条答案没送达
+            stats.expired += 1;
+            log.warn('回复已超时，迟到答案未发送', {
+              session_id: maskId(sessionId),
+              msg_id: maskId(msgId)
+            });
+          } else {
+            log.debug('迟到回复已有部分答案，丢弃', {
+              session_id: maskId(sessionId),
+              msg_id: maskId(msgId)
+            });
+          }
+          return;
+        }
+        // 先等兜底落地：保证访客看到的顺序是「抱歉…」在前、「补充：…」在后
+        await fallbackDone;
+        if (lateSent || latestMsgBySession.get(sessionId) !== msgId) {
+          stats.expired += 1;
+          log.info('迟到回复已有更新消息，丢弃', {
+            session_id: maskId(sessionId),
+            msg_id: maskId(msgId),
+            latest_msg_id: maskId(latestMsgBySession.get(sessionId))
+          });
+          return;
+        }
+        const lateOk = await sendReply(
+          sessionId,
+          msgId,
+          `${LATE_REPLY_PREFIX}${text}`,
+          1,
+          hardDeadline,
+          '-late'
+        );
+        if (!lateOk) {
+          // 窗口已过/会话已转人工：sendReply 内部已计入 expired，不能记成“已补发”
+          log.warn('迟到回复未送达', {
+            session_id: maskId(sessionId),
+            msg_id: maskId(msgId)
+          });
+          return;
+        }
+        lateSent = true;
+        stats.lateReply += 1;
+        log.info('Agent 迟到回复已补发', {
+          session_id: maskId(sessionId),
+          msg_id: maskId(msgId),
+          grace_ms: graceMs
+        });
+        return;
+      }
+
       finalCount += 1;
       // 不在这里取消截止计时器：dispatch 可能在 final 之后继续挂起，
       // 仍需由计时器释放会话队列；正常结束时由 finally 清理。
-      await sendReply(sessionId, msgId, finalizeOutbound(replyText), finalCount, hardDeadline);
+      await sendReply(sessionId, msgId, text, finalCount, hardDeadline);
     };
 
     let dispatchResult;
@@ -630,6 +710,8 @@ export function createInboundHandler({
         if (staleDispatches.get(route.sessionKey) === dispatchPromise) {
           staleDispatches.delete(route.sessionKey);
         }
+        // 本轮 dispatch 彻底结束：迟到补发窗口随之关闭（宽限期内 deliver 已在结算前完成）
+        if (latestMsgBySession.get(sessionId) === msgId) latestMsgBySession.delete(sessionId);
       };
       dispatchPromise.then(clearStale, clearStale);
       dispatchResult = await Promise.race([dispatchPromise, deadlinePromise]);
@@ -792,8 +874,22 @@ export function createInboundHandler({
     // 截止时间从消息到达时开始计算，排队等待不能顺延服务端 60s 回复窗口；
     // hardDeadline 是发送阶段也不能越过的硬限制。
     const deadline = Date.now() + account.replyTimeoutMs;
+    // 开启宽限后，发送硬闸顺延到「预算 + 宽限」：兜底已经先发，
+    // 迟到的答案作为「补充：」再发一条；关闭宽限时仍卡服务端窗口上沿。
+    const graceMs = Math.max(0, Number(account.lateReplyGraceMs) || 0);
     const hardDeadline =
-      deadline - account.replyTimeoutMs + HARD_REPLY_WINDOW_MS - WINDOW_SAFETY_MS;
+      graceMs > 0
+        ? deadline + graceMs
+        : deadline - account.replyTimeoutMs + HARD_REPLY_WINDOW_MS - WINDOW_SAFETY_MS;
+    // 记录本会话最新消息：迟到的旧答案不能插到新问题后面
+    // 先删再写：Map.set 不刷新插入顺序，活跃会话会一直停在“最老”而被误删
+    latestMsgBySession.delete(sessionId);
+    latestMsgBySession.set(sessionId, msgId);
+    // 超出上限时删最久未活动的会话（Map 迭代顺序即插入顺序）
+    if (latestMsgBySession.size > MAX_LATEST_SESSIONS) {
+      const oldest = latestMsgBySession.keys().next().value;
+      if (oldest !== undefined) latestMsgBySession.delete(oldest);
+    }
     queue
       .run(sessionId, () => processMessage(data, deadline, hardDeadline))
       .catch((err) => {
