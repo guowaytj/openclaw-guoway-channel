@@ -16,7 +16,7 @@
 
 - **零 SDK 依赖**：直接导出手写 `ChannelPlugin` 对象，不导入 `openclaw/plugin-sdk/*`，纯 ESM + `ws`，升级宿主不容易因编译产物变化而崩溃
 - **真实渠道语义**：`gateway.startAccount` 管理 Bot WebSocket 生命周期，`outbound.sendText` 支持 Agent 主动发消息
-- **45 秒窗口适配**：服务端只等 45s，插件从消息到达起算默认 38s 发兜底（排队时间也计入），可配置 5–43s；超时会主动结束本轮并释放会话队列，发送阶段同样受 45s 硬窗口约束，超窗直接放弃，避免双重答案
+- **60 秒窗口适配**：服务端只等 60s，插件从消息到达起算默认 50s 发兜底（排队时间也计入），可配置 5–55s；超时会主动结束本轮并释放会话队列，发送阶段同样受 60s 硬窗口约束，超窗直接放弃，避免双重答案
 - **只发最终回复**：`block` / `tool` 中间产物全部丢弃，避免访客收到碎片；兼容 `queuedFinal` 兜底
 - **会话级串行**：同一访客会话按顺序处理，不同会话并行，并发上限可配；某轮 Agent 超时悬挂时，同会话后续消息直接兜底，不会并发跑两轮 Agent
 - **可靠投递**：`msg_id` 本地去重、`client_msg_id` 服务端幂等、长文本自动分块
@@ -160,7 +160,7 @@ export GUOWAY_BOT_SECRET=secret_xxx
 | `transferOnUnsupported` | boolean | `true` | 收到非文本消息时是否转人工 |
 | `fallbackReply` | string | 内置文案 | Agent 超时/异常/空回复时的兜底 |
 | `fallbackOnEmpty` | boolean | `true` | Agent 返回空回复时是否发兜底 |
-| `replyTimeoutMs` | integer | `40000` | 等待 Agent 的超时，范围 5000–43000 |
+| `replyTimeoutMs` | integer | `50000` | 等待 Agent 的超时，范围 5000–55000 |
 | `greetingFastReply` | boolean | `true` | 纯问候（你好/hi/在吗等）由插件直接回接待语，不调用 Agent，避免准备超时误发兜底 |
 | `skipKnowledgeForGreeting` | boolean | `true` | 关闭 `greetingFastReply` 时，问候仍跳过知识库检索（必然未命中且白等最长 3s） |
 | `maxConcurrency` | integer | `8` | 不同会话之间的最大并发 |
@@ -186,7 +186,7 @@ export GUOWAY_BOT_SECRET=secret_xxx
 
 ## 行为与限制
 
-- **45s 回复窗口**：服务端超时后会回退内置机器人或兜底提示。插件默认从消息到达起算 40s 发兜底（排队等待同样消耗预算），务必保持 `replyTimeoutMs < 45000`；超时会结束本轮并释放队列。发送阶段还有 45s 硬闸：超过后即使 Agent 刚返回也不再发送，避免访客收到两条回复。
+- **60s 回复窗口**：服务端超时后会回退内置机器人或兜底提示。插件默认从消息到达起算 50s 发兜底（排队等待同样消耗预算），务必保持 `replyTimeoutMs < 60000`；超时会结束本轮并释放队列。发送阶段还有 60s 硬闸：超过后即使 Agent 刚返回也不再发送，避免访客收到两条回复。
 - **纯问候秒回**：`你好`/`hi`/`在吗` 这类不含实际问题的消息，由插件直接用机器人名拼一句接待语回给访客，不进 Agent、不检索知识库，因此不受 Agent 准备耗时影响（宿主准备上下文常耗 7–30s，问候走模型容易撞上回复窗口）。带实质问题的消息（如「你好，怎么收费」）照常进 Agent。
 - **同一 Bot 单活连接**：服务端只保留最新一条 WebSocket，多实例/多插件同时连同一 Bot 会互相踢下线。连续 5 次“连上就被踢”后插件会熔断为 `blocked` 并停止自动重连，避免两个实例无限互踢。
 - **停止与禁用**：`stop`/禁用账号后，已排队和在飞的消息都会被静默丢弃，不会再给访客发送回复。
@@ -335,7 +335,7 @@ openclaw-guoway-channel/
 | 回复 401 | `botSecret` 是否被重置；插件会自动刷新 token 并重试一次 |
 | 回复 409 | 会话已转人工/已关闭，属于正常竞态，插件会停止机器人回复 |
 | Agent 有输出但访客没收到 | 只发送 `kind=final`；检查是否被判定为中间块；查看 Gateway 日志中的「已回复访客」 |
-| 访客总是收到兜底文案 | Agent 处理超过 `replyTimeoutMs`（默认 40s），优化提示词/工具或降低耗时；纯问候已由 `greetingFastReply` 秒回，不会走模型 |
+| 访客总是收到兜底文案 | Agent 处理超过 `replyTimeoutMs`（默认 50s），优化提示词/工具或降低耗时；纯问候已由 `greetingFastReply` 秒回，不会走模型 |
 
 日志前缀统一为 `[guoway][<accountId>]`，`debug` 级别可看到重复消息、阶段过滤与重连细节。
 

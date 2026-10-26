@@ -203,7 +203,7 @@ test('配置：单账号、多账号合并、默认值与校验', () => {
   const main = resolveGuowayAccount(cfg, 'default');
   assert.equal(main.baseUrl, 'https://kf.example.com');
   assert.equal(main.wsUrl, 'wss://kf.example.com/ws');
-  assert.equal(main.replyTimeoutMs, 43000);
+  assert.equal(main.replyTimeoutMs, 55000);
   assert.deepEqual(main.autoTransferKeywords, ['转人工', '人工']);
   assert.equal(main.configured, true);
 

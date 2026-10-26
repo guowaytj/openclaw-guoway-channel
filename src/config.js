@@ -137,9 +137,9 @@ export function resolveGuowayAccount(cfg, accountId = DEFAULT_ACCOUNT_ID) {
     transferOnUnsupported: pickBoolean(raw.transferOnUnsupported, true),
     fallbackReply: pickString(raw.fallbackReply, DEFAULT_FALLBACK) || DEFAULT_FALLBACK,
     fallbackOnEmpty: pickBoolean(raw.fallbackOnEmpty, true),
-    // 服务端 45s 硬窗口内留出 5s 给超时提示的发送：38s 时 Agent 首轮常压线，
-    // 提前到 40s 可减少「明明能回复却被判超时」
-    replyTimeoutMs: pickInteger(raw.replyTimeoutMs, 40000, 5000, 43000),
+    // 服务端 60s 硬窗口内留出 10s 给超时提示的发送：50s 时 Agent 首轮常压线，
+    // 留足余量可减少「明明能回复却被判超时」
+    replyTimeoutMs: pickInteger(raw.replyTimeoutMs, 50000, 5000, 55000),
     // 纯问候由插件直接秒回，不调用模型：Agent 每轮准备上下文常耗 7–30s，
     // 问候走模型是「你好」被误判超时的主要原因
     greetingFastReply: pickBoolean(raw.greetingFastReply, true),

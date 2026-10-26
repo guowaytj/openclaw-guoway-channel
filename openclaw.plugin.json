@@ -108,9 +108,9 @@
           "replyTimeoutMs": {
             "type": "integer",
             "minimum": 5000,
-            "maximum": 43000,
-            "default": 40000,
-            "description": "等待 Agent 回复的超时时间，需小于服务端 45s 窗口"
+            "maximum": 55000,
+            "default": 50000,
+            "description": "等待 Agent 回复的超时时间，需小于服务端 60s 窗口"
           },
           "greetingFastReply": {
             "type": "boolean",

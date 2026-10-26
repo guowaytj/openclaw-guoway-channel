@@ -3,7 +3,7 @@
  * 再把 Agent 的最终回复通过 Bot HTTP 接口发回访客。
  *
  * 关键约束：
- *   - 服务端只给 Bot 45s 的回复窗口，超时会回退内置机器人/兜底提示；
+ *   - 服务端只给 Bot 60s 的回复窗口，超时会回退内置机器人/兜底提示；
  *   - 同一会话串行处理，避免回复乱序；
  *   - 只处理机器人阶段（serve_status=0 且 serve_type!=2）的消息；
  *   - client_msg_id 使用访客 msg_id，网络重试不会重复发消息。
@@ -28,9 +28,9 @@ import { maskId } from './util.js';
 const DEDUP_TTL_MS = 10 * 60 * 1000;
 const DEDUP_MAX = 5000;
 const UNSUPPORTED_MESSAGE_HINT = '已收到您的文件/图片，正在为您转接人工客服，请稍候。';
-// 服务端 45s 硬窗口对发送阶段同样有效：超过后内置兜底已回复，
+// 服务端 60s 硬窗口对发送阶段同样有效：超过后内置兜底已回复，
 // 插件再发就会形成“双重答案”，因此发送前必须再检查一次。
-const HARD_REPLY_WINDOW_MS = 45000;
+const HARD_REPLY_WINDOW_MS = 60000;
 const WINDOW_SAFETY_MS = 500;
 const SEND_TIMEOUT_MS = 15000;
 // 剩余窗口不足 1s 时不再尝试发送，否则 HTTP 超时会直接越过硬窗口
@@ -173,7 +173,7 @@ export function createInboundHandler({
     const content = String(text || '').trim();
     if (!content || disposed) return false;
 
-    // 发送阶段同样受服务端 45s 硬窗口约束：剩余时间不足时直接放弃，
+    // 发送阶段同样受服务端 60s 硬窗口约束：剩余时间不足时直接放弃，
     // 避免内置兜底已经回复、插件又补一条“双重答案”。
     const remainingMs = Number.isFinite(hardDeadline)
       ? hardDeadline - Date.now()
@@ -190,7 +190,7 @@ export function createInboundHandler({
     }
 
     const clientMsgId = index <= 1 ? msgId : `${msgId}-f${index}`;
-    // HTTP 超时不能超出剩余窗口，避免发送阶段把总耗时拖过 45s
+    // HTTP 超时不能超出剩余窗口，避免发送阶段把总耗时拖过 60s
     const timeoutMs = Math.min(SEND_TIMEOUT_MS, remainingMs);
     try {
       await sendMessage({
@@ -358,7 +358,7 @@ export function createInboundHandler({
       return;
     }
 
-    // 45s 窗口从消息到达服务端开始计时，排队等待也消耗预算。
+    // 60s 窗口从消息到达服务端开始计时，排队等待也消耗预算。
     // 预算耗尽时不再调用 Agent，直接给访客一个确定性答复，避免再无谓占用模型资源。
     const remainingMs = Number.isFinite(deadline)
       ? deadline - Date.now()
@@ -789,7 +789,7 @@ export function createInboundHandler({
       return;
     }
 
-    // 截止时间从消息到达时开始计算，排队等待不能顺延服务端 45s 回复窗口；
+    // 截止时间从消息到达时开始计算，排队等待不能顺延服务端 60s 回复窗口；
     // hardDeadline 是发送阶段也不能越过的硬限制。
     const deadline = Date.now() + account.replyTimeoutMs;
     const hardDeadline =
