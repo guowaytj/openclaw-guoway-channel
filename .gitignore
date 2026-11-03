@@ -1,5 +1,11 @@
 node_modules/
 .env
+.env.*
+!.env.example
 *.log
 .DS_Store
 coverage/
+
+# 运行时配置可能被放到插件目录，内含 botId / botSecret，绝不能提交
+openclaw.json
+*.local.json
