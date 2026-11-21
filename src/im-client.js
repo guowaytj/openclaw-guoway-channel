@@ -5,7 +5,8 @@
  *   - 同一 Bot 只保留最新一条 WebSocket，重复连接会踢掉旧连接；
  *   - 建连后首帧发送 GET /api/v1/bot/ping 完成认证，X-Request-ID 必须是合法 UUID；
  *   - 服务端每 60s 发 ping 保活，读超时 150s；ws 库会自动回 pong；
- *   - 通知事件为 bot_message_receive，数据里带 session_id / msg_id / content 等字段。
+ *   - 通知事件：bot_message_receive（访客消息）、session_transfer（坐席接入）、
+ *     session_closed（会话关闭）、bot_auth_revoked（授权吊销）。
  */
 import WebSocket from 'ws';
 import { ApiError, BotApi } from './bot-api.js';
@@ -16,7 +17,10 @@ import { uuidv7 } from './uuid.js';
 const MAX_REPLACED_RETRIES = 5;
 
 export class ImClient {
-  constructor(account, { onMessage, onConnect, onDisconnect, onAuthRevoked, onBlocked, log } = {}) {
+  constructor(
+    account,
+    { onMessage, onConnect, onDisconnect, onAuthRevoked, onBlocked, onSessionEvent, log } = {}
+  ) {
     this.cfg = account;
     this.log = log;
     this.onMessage = onMessage;
@@ -24,6 +28,7 @@ export class ImClient {
     this.onDisconnect = onDisconnect;
     this.onAuthRevoked = onAuthRevoked;
     this.onBlocked = onBlocked;
+    this.onSessionEvent = onSessionEvent;
 
     this.http = new BotApi({
       baseUrl: account.baseUrl,
@@ -381,6 +386,16 @@ export class ImClient {
       // 清空 token 并断开，下一轮重新换 token；若 Bot 仍被禁用会按退避重试
       this.http.token = '';
       this.reconnectNow('bot auth revoked');
+      return;
+    }
+
+    // 会话状态事件：坐席已接管或会话已关闭，Bot 应立刻停止接管该会话。
+    // 这是加速通道：漏收也不会错发（发送接口本身会拒绝非机器人阶段的消息）。
+    if (frame.event === 'session_transfer' || frame.event === 'session_closed') {
+      const data = frame.data || {};
+      Promise.resolve()
+        .then(() => this.onSessionEvent?.(frame.event, data))
+        .catch((err) => this.log?.error?.('会话事件回调异常', { err }));
       return;
     }
 

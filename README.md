@@ -22,6 +22,7 @@
 - **可靠投递**：`msg_id` 本地去重、`client_msg_id` 服务端幂等、长文本自动分块
 - **转人工**：关键词直达人工；非文本消息（图片/文件等）提示后转人工
 - **阶段过滤**：只处理机器人阶段（`serve_status=0` 且 `serve_type≠2`），已转人工/已关闭会话不再抢答
+- **会话事件**：收到服务端 `session_transfer`（坐席接入）/ `session_closed`（会话关闭）后立即静默该会话——在飞轮次的回复不再发送、排队消息不再进入 Agent；插件自己发起的转人工也会立即静默，并把接口返回的排队态势（排队位次/在线坐席数）写入日志
 - **连接自愈**：指数退避重连（1s–30s，带抖动）、401 自动刷新 token、`bot_auth_revoked` 自动重建连接；连续 5 次“连上就被踢”判定多实例占用同一 Bot，熔断为 `blocked` 并停止自动重连
 - **出站不打架**：主动发消息复用 Gateway 已建立的 `ImClient`，不会新建 WebSocket 把正在收消息的连接踢掉
 - **多账号**：一个插件进程可接多个 Bot；删除 `default` 不影响 `accounts` 下其他账号
@@ -56,7 +57,7 @@ openclaw plugins inspect guoway --runtime --json
 ```bash
 cd openclaw-guoway-channel
 npm pack --pack-destination /tmp
-openclaw plugins install npm-pack:/tmp/guoway-openclaw-guoway-1.0.1.tgz --force
+openclaw plugins install npm-pack:/tmp/guoway-openclaw-guoway-1.1.0.tgz --force
 openclaw plugins inspect guoway --runtime --json
 ```
 
@@ -194,7 +195,7 @@ export GUOWAY_BOT_SECRET=secret_xxx
 - **纯问候秒回**：`你好`/`hi`/`在吗` 这类不含实际问题的消息，由插件直接用机器人名拼一句接待语回给访客，不进 Agent、不检索知识库，因此不受 Agent 准备耗时影响（宿主准备上下文常耗 7–30s，问候走模型容易撞上回复窗口）。带实质问题的消息（如「你好，怎么收费」）照常进 Agent。
 - **同一 Bot 单活连接**：服务端只保留最新一条 WebSocket，多实例/多插件同时连同一 Bot 会互相踢下线。连续 5 次“连上就被踢”后插件会熔断为 `blocked` 并停止自动重连，避免两个实例无限互踢。
 - **停止与禁用**：`stop`/禁用账号后，已排队和在飞的消息都会被静默丢弃，不会再给访客发送回复。
-- **机器人阶段**：只处理 `serve_status=0` 且 `serve_type≠2` 的消息；访客已转人工或会话关闭后，服务端返回 409，插件静默停止回复。
+- **机器人阶段与接管退出**：只处理 `serve_status=0` 且 `serve_type≠2` 的消息；访客已转人工或会话关闭后，服务端返回 409，插件静默停止回复。服务端推送 `session_transfer` / `session_closed` 事件时插件会提前静默该会话（30 分钟后自动解除），不再等 409；转人工接口返回的 `queue`（排队位次/在线坐席数）记录在日志里。
 - **非文本消息**：图片、文件、语音等不会下载，只发送提示文案并按 `transferOnUnsupported` 转人工。
 - **回复形态**：只发送 Agent 的最终文本，长文本按 2000 字自动分块；不支持媒体、表情回应、编辑消息。
 - **白名单**：`dmPolicy=allowlist` 时，`allowFrom` 可填 `visitor_id` 或 `session_id`（不区分大小写）。

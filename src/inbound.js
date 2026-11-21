@@ -27,6 +27,10 @@ import { maskId } from './util.js';
 
 const DEDUP_TTL_MS = 10 * 60 * 1000;
 const DEDUP_MAX = 5000;
+// 会话事件（坐席接入/会话关闭）后的抑制时长：事件只是加速通道，
+// 过期后仍以消息自带的 serve_status/serve_type 判断
+const MUTED_TTL_MS = 30 * 60 * 1000;
+const MAX_MUTED_SESSIONS = 1000;
 const UNSUPPORTED_MESSAGE_HINT = '已收到您的文件/图片，正在为您转接人工客服，请稍候。';
 // 服务端 60s 硬窗口对发送阶段同样有效：超过后内置兜底已回复，
 // 插件再发就会形成“双重答案”，因此发送前必须再检查一次。
@@ -83,6 +87,9 @@ export function createInboundHandler({
   log
 }) {
   const seen = new Map();
+  // 已由坐席接管或已关闭的会话：收到 WS 会话事件后立即抑制，
+  // 避免在飞轮次把答案发给已被坐席接管的访客
+  const mutedSessions = new Map();
   const startedAt = Date.now();
   const stats = {
     received: 0,
@@ -96,7 +103,9 @@ export function createInboundHandler({
     greeting: 0,
     blocked: 0,
     filtered: 0,
-    lateReply: 0
+    lateReply: 0,
+    sessionEvents: 0,
+    muted: 0
   };
 
   // 超时后仍在后台运行的 dispatch：用它阻止同一会话并发跑两轮 Agent，
@@ -116,6 +125,57 @@ export function createInboundHandler({
     for (const release of [...activeReleases]) release(new Error('inbound disposed'));
     activeReleases.clear();
     queue.clear(new Error('inbound disposed'));
+    mutedSessions.clear();
+  }
+
+  function isMuted(sessionId) {
+    const key = String(sessionId || '');
+    if (!key) return false;
+    const entry = mutedSessions.get(key);
+    if (!entry) return false;
+    if (entry.until <= Date.now()) {
+      mutedSessions.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  function muteSession(sessionId, reason) {
+    const key = String(sessionId || '');
+    if (!key) return;
+    mutedSessions.set(key, { reason, until: Date.now() + MUTED_TTL_MS });
+    if (mutedSessions.size <= MAX_MUTED_SESSIONS) return;
+    const now = Date.now();
+    for (const [id, entry] of mutedSessions) {
+      if (entry.until <= now) mutedSessions.delete(id);
+    }
+    while (mutedSessions.size > MAX_MUTED_SESSIONS) {
+      mutedSessions.delete(mutedSessions.keys().next().value);
+    }
+  }
+
+  /**
+   * 处理服务端会话事件：坐席接入（session_transfer）或会话关闭（session_closed）后，
+   * Bot 不再回复该会话。在飞轮次的发送会被 sendReply 拦下，排队消息直接跳过。
+   * @returns {boolean} 是否识别并处理了该事件
+   */
+  function handleSessionEvent(event, data) {
+    if (disposed) return false;
+    if (event !== 'session_transfer' && event !== 'session_closed') return false;
+    const sessionId = String(data?.session_id || '');
+    if (!sessionId) return false;
+    stats.sessionEvents += 1;
+    const reason =
+      String(data?.reason || '') || (event === 'session_transfer' ? 'agent_accepted' : 'closed');
+    muteSession(sessionId, event + ':' + reason);
+    // 释放该会话的上下文引用，避免已被接管的会话长期占用内存
+    latestMsgBySession.delete(sessionId);
+    log.info('会话已转人工或已关闭，Bot 停止回复', {
+      event,
+      reason,
+      session_id: maskId(sessionId)
+    });
+    return true;
   }
 
   /**
@@ -129,6 +189,7 @@ export function createInboundHandler({
       queue_pending: Array.isArray(queue.pending) ? queue.pending.length : 0,
       stale_dispatches: staleDispatches.size,
       latest_sessions: latestMsgBySession.size,
+      muted_sessions: mutedSessions.size,
       started_at: startedAt
     };
   }
@@ -164,9 +225,15 @@ export function createInboundHandler({
 
   async function transfer(sessionId, reason) {
     try {
-      await transferToHuman(sessionId);
+      const data = await transferToHuman(sessionId);
       stats.transferred += 1;
-      log.info('已转人工', { session_id: maskId(sessionId), reason });
+      // 转人工成功后立即抑制：WS 的 session_transfer 事件随后会到，但不能等它
+      muteSession(sessionId, 'bot_transfer:' + reason);
+      log.info('已转人工', {
+        session_id: maskId(sessionId),
+        reason,
+        queue: data?.queue ?? null
+      });
       return true;
     } catch (err) {
       log.error('转人工失败', { session_id: maskId(sessionId), reason, err });
@@ -195,6 +262,11 @@ export function createInboundHandler({
   async function sendReply(sessionId, msgId, text, index, hardDeadline, idSuffix = '') {
     const content = String(text || '').trim();
     if (!content || disposed) return false;
+    // 坐席已接管/会话已关闭：在飞轮次的最终答案也不再发给访客
+    if (isMuted(sessionId)) {
+      log.info('会话已转人工或已关闭，丢弃待发送回复', { session_id: maskId(sessionId) });
+      return false;
+    }
 
     // 发送阶段同样受服务端 60s 硬窗口约束：剩余时间不足时直接放弃，
     // 避免内置兜底已经回复、插件又补一条“双重答案”。
@@ -782,6 +854,13 @@ export function createInboundHandler({
       return;
     }
 
+    // 已收到会话事件（坐席接入/会话关闭）：排队中的旧消息不再进入 Agent
+    if (isMuted(sessionId)) {
+      stats.muted += 1;
+      log.debug('会话已转人工或已关闭，跳过排队消息', { session_id: maskId(sessionId) });
+      return;
+    }
+
     // 只处理机器人阶段：已转人工/已关闭的会话不再由 Bot 接管
     const serveStatus = Number(data.serve_status ?? 0);
     const serveType = Number(data.serve_type ?? 0);
@@ -921,5 +1000,5 @@ export function createInboundHandler({
       });
   }
 
-  return { handle, stats, snapshot, queue, dispose };
+  return { handle, handleSessionEvent, stats, snapshot, queue, dispose };
 }

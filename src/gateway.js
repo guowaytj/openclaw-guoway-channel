@@ -105,6 +105,10 @@ export function createGuowayGateway() {
           if (authBlocked) return;
           patchStatus({ connected: false, lifecycle: 'recovering' });
         },
+        onSessionEvent: (event, data) => {
+          if (stopped) return;
+          inbound.handleSessionEvent(event, data);
+        },
         onAuthRevoked: () => {
           if (stopped) return;
           authBlocked = true;

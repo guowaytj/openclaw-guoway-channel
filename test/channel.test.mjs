@@ -462,6 +462,108 @@ test('入站：命中关键词直接转人工，不进入 Agent', async () => {
   assert.equal(inbound.stats.transferred, 1);
 });
 
+test('WS：session_transfer / session_closed 通知触发会话事件回调', async () => {
+  const client = new ImClient(resolveGuowayAccount(makeCfg('http://127.0.0.1:1'), 'default'), {});
+  const events = [];
+  client.onSessionEvent = (event, data) => events.push([event, data]);
+
+  client.handleNotify({ event: 'session_transfer', data: { session_id: 's1', reason: 'agent_accepted' } });
+  client.handleNotify({ event: 'session_closed', data: { session_id: 's1', reason: 'agent_closed' } });
+  await sleep(10);
+
+  assert.equal(events.length, 2);
+  assert.equal(events[0][0], 'session_transfer');
+  assert.equal(events[0][1].reason, 'agent_accepted');
+  assert.equal(events[1][0], 'session_closed');
+});
+
+test('会话事件：坐席接入后丢弃在飞回复，同会话后续消息不再进 Agent', async () => {
+  // Agent 的 final 延后 200ms 到达：期间收到 session_transfer，答案必须被丢弃
+  const { inbound, sends, calls } = createUnitInbound({ runtimeOptions: { deliverDelayMs: 200 } });
+
+  inbound.handle(makeMessage({ msg_id: 'mute-1', session_id: 'sess-mute' }));
+  await waitFor(() => calls.dispatched.length === 1);
+
+  assert.equal(
+    inbound.handleSessionEvent('session_transfer', {
+      session_id: 'sess-mute',
+      reason: 'agent_accepted'
+    }),
+    true
+  );
+  await sleep(400);
+
+  // 在飞轮次的最终答案没有发给访客
+  assert.equal(sends.length, 0);
+
+  // 同一会话再来消息：直接跳过，不调用 Agent
+  inbound.handle(makeMessage({ msg_id: 'mute-2', session_id: 'sess-mute' }));
+  await sleep(100);
+  assert.equal(calls.dispatched.length, 1);
+  assert.equal(inbound.stats.muted, 1);
+
+  const snap = inbound.snapshot();
+  assert.equal(snap.sessionEvents, 1);
+  assert.equal(snap.muted_sessions, 1);
+});
+
+test('会话事件：session_closed 只抑制该会话，其他会话照常回复', async () => {
+  const { inbound, sends, calls } = createUnitInbound();
+
+  inbound.handleSessionEvent('session_closed', {
+    session_id: 'sess-closed',
+    reason: 'agent_closed'
+  });
+  inbound.handle(makeMessage({ msg_id: 'closed-1', session_id: 'sess-closed' }));
+  inbound.handle(makeMessage({ msg_id: 'other-1', session_id: 'sess-other' }));
+  await waitFor(() => sends.length === 1);
+  await sleep(100);
+
+  assert.equal(calls.dispatched.length, 1);
+  assert.equal(calls.dispatched[0].To, 'sess-other');
+});
+
+test('会话事件：转人工成功后立即抑制，并记录排队态势', async () => {
+  const logs = [];
+  const log = {
+    debug() {},
+    info: (msg, meta) => logs.push([msg, meta]),
+    warn() {},
+    error() {}
+  };
+  const cfg = makeCfg('http://127.0.0.1:1');
+  const account = resolveGuowayAccount(cfg, 'default');
+  const { runtime, calls } = createFakeRuntime();
+  const inbound = createInboundHandler({
+    cfg,
+    account,
+    runtime,
+    queue: new KeyedQueue({ concurrency: 2 }),
+    sendMessage: async () => ({}),
+    transferToHuman: async () => ({
+      transferred: true,
+      queue: { queue_position: 2, queued: true }
+    }),
+    log
+  });
+
+  inbound.handle(makeMessage({ msg_id: 'tf-1', session_id: 'sess-tf', content: '我要转人工' }));
+  await waitFor(() => inbound.stats.transferred === 1);
+  // 转人工后的普通问题不再进入 Agent（WS 事件可能还没到）
+  inbound.handle(makeMessage({ msg_id: 'tf-2', session_id: 'sess-tf' }));
+  await sleep(100);
+
+  assert.equal(calls.dispatched.length, 0);
+  const transferLog = logs.find(([msg]) => msg === '已转人工');
+  assert.deepEqual(transferLog[1].queue, { queue_position: 2, queued: true });
+});
+
+test('会话事件：未知事件或缺少 session_id 时返回 false', () => {
+  const { inbound } = createUnitInbound();
+  assert.equal(inbound.handleSessionEvent('bot_typing', { session_id: 's1' }), false);
+  assert.equal(inbound.handleSessionEvent('session_transfer', {}), false);
+});
+
 test('入站：命令类消息不进入 Agent，直接回固定话术', async () => {
   const { inbound, sends, calls } = createUnitInbound();
 

@@ -7,7 +7,8 @@
  *   - POST /api/v1/bot/messages（支持 client_msg_id 幂等）
  *   - POST /api/v1/bot/sessions/:id/transfer
  *   - GET  /api/v1/bot/sessions/:id/messages
- *   - WS   /ws（首帧 Bearer 认证，推送 bot_message_receive / bot_auth_revoked）
+ *   - WS   /ws（首帧 Bearer 认证，推送 bot_message_receive / session_transfer /
+ *           session_closed / bot_auth_revoked）
  */
 import http from 'node:http';
 import { WebSocketServer } from 'ws';
@@ -175,7 +176,16 @@ export async function startMockBot({
         const sessionId = decodeURIComponent(transferMatch[1]);
         state.transfers.push(sessionId);
         notifyWaiters();
-        return sendJson(res, 200, { code: 0, data: { session_id: sessionId, status: 'transferred' } });
+        return sendJson(res, 200, {
+          code: 0,
+          data: {
+            session_id: sessionId,
+            status: 'transferred',
+            already_human: false,
+            // 排队态势：真实服务端返回在线坐席数与排队位次
+            queue: { online_agents: 2, queued: true, queue_position: 1, waiting_count: 1 }
+          }
+        });
       }
 
       const messagesMatch = url.pathname.match(/^\/api\/v1\/bot\/sessions\/([^/]+)\/messages$/);
@@ -250,6 +260,10 @@ export async function startMockBot({
     waitForTransfers: (count = 1) => waitFor(() => state.transfers.length >= count),
     pushMessage: (data) => {
       const frame = JSON.stringify({ type: 'notify', event: 'bot_message_receive', data });
+      for (const socket of sockets) socket.send(frame);
+    },
+    pushSessionEvent: (event, data) => {
+      const frame = JSON.stringify({ type: 'notify', event, data });
       for (const socket of sockets) socket.send(frame);
     },
     pushAuthRevoked: () => {
